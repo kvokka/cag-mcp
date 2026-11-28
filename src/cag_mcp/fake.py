@@ -24,6 +24,7 @@ from cag_mcp.provider import MIN_CACHEABLE_TOKENS, TTL_SECONDS, blocks_of
 
 _FILE_RE = re.compile(r'<file path="([^"]*)"(?: status="[a-z]+")?>\n(.*?)\n</file>', re.S)
 _DIFF_RE = re.compile(r'<diff path="([^"]*)">\n(.*?)</diff>', re.S)
+_DELETED_RE = re.compile(r'<deleted path="([^"]*)"/>')
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@")
 
 
@@ -144,6 +145,8 @@ class FakeClient:
             files.update(dict(_FILE_RE.findall(text)))  # overlay blocks come later and win
             for path, diff in _DIFF_RE.findall(text):
                 files[path] = _patch(files.get(path, ""), diff)
+            for path in _DELETED_RE.findall(text):
+                files.pop(path, None)
         best, best_score = None, 0
         for path, body in files.items():
             for line in body.splitlines():

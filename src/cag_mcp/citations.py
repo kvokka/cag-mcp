@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from cag_mcp.corpus import unattr
+
 
 def locate(text: str, quote: str) -> tuple[int, int] | None:
     needle = " ".join(quote.split())
@@ -34,10 +36,11 @@ def resolve(citations: list[dict[str, str]], files: Callable[[str], str | None])
     """Every citation comes back: with `start`/`end` when found, otherwise `verified: False` and a reason.
 
     `files(path)` gives the current text of a corpus file, or None when it is not in the corpus or not readable.
+    A cited path is taken in its prompt form (see `corpus.attr`) and comes back as the path of the file.
     """
     out: list[dict[str, object]] = []
     for c in citations:
-        path, quote = c["path"].removeprefix("./"), c["quote"]
+        path, quote = unattr(c["path"]).removeprefix("./"), c["quote"]
         text = files(path)
         if text is None:
             out.append({"path": path, "quote": quote, "verified": False, "reason": "file not readable in the corpus"})

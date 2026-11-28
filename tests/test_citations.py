@@ -2,7 +2,7 @@ from cag_mcp.citations import format_citation, locate, resolve
 from cag_mcp.engine import Engine
 from cag_mcp.fake import FakeClient
 
-from .conftest import DOCS, write
+from .conftest import DOCS, commit, write
 
 TEXT = "# Title\n\nThe installer   needs\nPython 3.12 or later.\n\n  Indented   line here.\n"
 
@@ -65,3 +65,32 @@ def test_a_cited_file_removed_or_behind_a_symlink_is_unverified(project, env, cl
     cites = engine.answer("How do I install?")["citations"]
     assert [c["verified"] for c in cites] == [False, False]
     assert all(c["reason"] == "file not readable in the corpus" for c in cites)
+
+
+def test_paths_with_xml_entities_resolve_to_their_own_files(project, engine, fake):
+    write(
+        project,
+        {
+            "docs/R&D.md": "Research budget is seven units.\n",
+            "docs/R&amp;D.md": "Literal entity spending is nine units.\n",
+        },
+    )
+    commit(project, "entities")
+    for question, path, quote in (
+        ("What is the research budget?", "docs/R&D.md", "Research budget is seven units."),
+        ("What is the literal entity spending?", "docs/R&amp;D.md", "Literal entity spending is nine units."),
+    ):
+        [c] = engine.answer(question)["citations"]
+        assert c == {"path": path, "quote": quote, "verified": True, "start": 1, "end": 1}
+    assert 'path="docs/R&amp;amp;D.md"' in fake.calls[0]["input"][0]["content"][0]["text"]
+
+
+def test_the_fake_stops_citing_a_file_the_overlay_deletes(project, engine, fake):
+    write(project, {"docs/launch.md": "The launch code word is zebra.\n"})
+    commit(project, "launch")
+    assert engine.answer("What is the launch code word?")["citations"][0]["path"] == "docs/launch.md"
+    (project / "docs/launch.md").unlink()
+    commit(project, "remove launch")
+    reply = engine.answer("What is the launch code word?")
+    assert reply["overlay_bytes"] > 0 and reply["usage"].cached > 0
+    assert all(c["path"] != "docs/launch.md" for c in reply["citations"])

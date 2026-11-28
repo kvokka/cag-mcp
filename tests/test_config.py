@@ -172,3 +172,28 @@ def test_readme_documents_every_key_and_environment_variable():
         assert f"`{dotted}`" in readme and f"`{env_name(dotted)}`" in readme, dotted
     for name in ("OPENAI_API_KEY", "CLAUDE_PROJECT_DIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
         assert f"`{name}`" in readme
+
+
+def test_partial_price_overrides_merge_per_key_and_per_corpus(tmp_path: Path, env):
+    from cag_mcp.provider import prices_for
+
+    user_file(env, "[prices.m]\ninput = 1.0\ncached_input = 0.1\n[prices.gpt-6-luna]\ninput = 0.2\n")
+    write(
+        tmp_path,
+        {
+            ".cag-mcp.toml": "[prices.m]\noutput = 3.0\n"
+            + CORPUS
+            + '[corpus.other]\ninclude = ["*.md"]\n[corpus.other.prices.m]\ninput = 2.0\n'
+        },
+    )
+    default, other = settings(tmp_path, env), settings(tmp_path, env, "other")
+    assert prices_for("m", default.prices) == {"input": 1.0, "cached_input": 0.1, "output": 3.0}
+    assert prices_for("m", other.prices) == {"input": 2.0, "cached_input": 0.1, "output": 3.0}
+    assert prices_for("gpt-6-luna", default.prices) == {"input": 0.2, "cached_input": 0.01, "output": 0.50}
+
+
+@pytest.mark.parametrize("name", ["..", ".hidden", "a/b", "a\\\\b", "x" * 65])
+def test_corpus_names_cannot_leave_the_state_dir(tmp_path: Path, env, name):
+    write(tmp_path, {".cag-mcp.toml": f'[corpus."{name}"]\ninclude = ["*.md"]\n'})
+    with pytest.raises(ConfigError, match="corpus name"):
+        load_config(tmp_path, env)

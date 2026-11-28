@@ -102,18 +102,22 @@ could redirect the docs and your key to its own endpoint.
 | `overlay.whole_file_percent` | `50` | `CAG_MCP_OVERLAY_WHOLE_FILE_PERCENT` | a changed file whose diff exceeds this % of the new file is sent whole |
 | `corpus.<name>.include` | required | none | list of glob masks |
 | `corpus.<name>.exclude` | `[]` | none | list of glob masks |
-| `prices.<model>.input`, `.cached_input`, `.output` | built-in for two models | none | USD per 1M tokens for the cost estimate in `status` |
+| `prices.<model>.input`, `.cached_input`, `.output` | built-in for two models | none | USD per 1M tokens for the cost estimate; merged per model and per key: built-in < user file < project file < corpus table |
 
 Booleans in the environment accept `true/false`, `1/0`, `yes/no`, `on/off`; an empty variable counts as unset.
 `include`, `exclude` and `prices` are tables or lists, not scalars, so they have no environment variable. Corpus
-tables belong in the project file only; the user file may set every other key, including `prices`.
+tables belong in the project file only; the user file may set every other key, including `prices`. A price table
+may set only some of the three values: a project file that sets `prices.m.output` keeps the user file's
+`prices.m.input`. A corpus table may carry its own `prices` as well (`[corpus.<name>.prices.<model>]`).
 
 Masks match paths relative to the project root with `/` separators: `**` crosses directories (`docs/**`,
 `**/*.md`), `*` and `?` do not, `[abc]` and `[!abc]` are character classes. A file matching any `exclude` mask is
 left out.
 
 A project needs at least one corpus; the conventional name is `default`, which every tool uses unless told
-otherwise. A corpus table may override any non-credential key:
+otherwise. A corpus name is one path component of the state directory: letters, digits, `_`, `.` and `-`,
+starting with a letter or digit, at most 64 characters; any other name is an error. A corpus table may override
+any non-credential key:
 
 ```toml
 # .cag-mcp.toml
@@ -133,10 +137,11 @@ max_percent = 5
 api_key = "sk-..."
 cache_ttl = "12h"
 
-[prices."my-model"]
-input = 0.2
-cached_input = 0.02
-output = 1.0
+# Prices of a model without built-in ones, in USD per 1M tokens, copied from its pricing page:
+# [prices."<model>"]
+# input = ...
+# cached_input = ...
+# output = ...
 ```
 
 Built-in prices (USD per 1M tokens, from the model pages, checked 2026-11-28):
@@ -147,7 +152,10 @@ Built-in prices (USD per 1M tokens, from the model pages, checked 2026-11-28):
 | `gpt-6.1-terra` | 1.00 | 0.05 | 5.00 |
 
 Cache writes are billed at 1.25x the input price for the `30m` tier and 2.5x for `12h`, instead of the ordinary
-input price. For other models `status` reports tokens only, unless `prices` gives all three values.
+input price; uncached input is `input - cached - written`. A request with more than 272,000 input tokens is billed
+at 2x the input and cache rates and 1.5x the output rate for the whole request (both model pages). Every request is
+priced on its own, and the ledger keeps the tokens of such long requests apart, so the cumulative estimate in
+`status` keeps both tiers. For other models `status` reports tokens only, unless `prices` gives all three values.
 
 Other environment variables: `CLAUDE_PROJECT_DIR` (the project), `XDG_CONFIG_HOME` (the user file),
 `XDG_CACHE_HOME` (the default `state_dir`), `OPENAI_API_KEY` (fallback key). The research and benchmark harnesses
@@ -157,13 +165,17 @@ read `CAG_MCP_API_KEY` / `OPENAI_API_KEY` and `CAG_MCP_URL` only.
 
 - **`ask(question, corpus = "default")`**: one Responses API call with a JSON-schema structured output (a brief
   answer, whether the docs answer the question at all, citations as `{path, quote}`). Each quote is resolved in the
-  *current* file on disk by a whitespace-normalized match and returned as `path:start-end`. A quote that cannot be
-  found, or a path outside the corpus, is returned marked unverified with the quote and no lines; it is never
-  dropped and never given invented lines.
-- **`status(corpus?)`**: per corpus, the file count and estimated tokens, skipped (non-UTF-8) files, the snapshot
+  *current* file on disk by a whitespace-normalized match and returned as `path:start-end`: the cited files of the
+  corpus are read again after the provider has replied, so an edit made while the question was in flight is seen.
+  A quote that cannot be found, a path outside the corpus, or a file that is gone, not UTF-8 or reached through a
+  symlink is returned marked unverified with the quote and no lines; it is never dropped and never given invented
+  lines.
+- **`status(corpus?)`**: for the named corpus, or, with no argument, for every corpus of the project file in name
+  order: the file count and estimated tokens, skipped (non-UTF-8) files, the snapshot
   a question would use now with its age and predicted cache expiry, the overlay size against both limits, the last
   request's cached and written tokens, cumulative tokens by kind over the local snapshots, an estimated cost, the
-  counts of cache-prediction mismatches, and warnings (over `long_prompt_tokens` or `max_input_tokens`).
+  counts of cache-prediction mismatches, and warnings (over `long_prompt_tokens` or `max_input_tokens`). A snapshot
+  whose cache was never written (just after `rebuild`) is shown as "provider cache not written yet".
 - **`rebuild(corpus = "default")`**: build a new snapshot from this checkout now. The next question from a checkout
   that matches it exactly uses it (and pays its cache write); after that it is chosen like any other snapshot.
 
@@ -195,19 +207,27 @@ byte), `manifest.json` (paths, content hashes and byte ranges in the prefix, the
   same snapshot, whichever checkout built it.
 - **Selection.** Inside git with `respect_gitignore = true`: tracked files that match `include` and not `exclude`,
   read from the working tree (a tracked file deleted from disk is treated as deleted). With
-  `respect_gitignore = false`, or outside git: files on disk by the same masks, skipping `.git`. Symlinks are
-  skipped. Files that are not valid UTF-8 are skipped and listed in `status`.
+  `respect_gitignore = false`, or outside git: files on disk by the same masks, skipping `.git`. A file that is a
+  symlink, or that lies under a symlinked directory, is skipped: it could lead outside the project. Files that are not valid UTF-8 are skipped and listed in `status`.
 - **The overlay** is one cumulative difference between a snapshot and the files of the asking checkout, recomputed
   on every question from the manifest; there is no watcher. Per changed file a unified diff, or the whole new file
   when the diff is larger than `overlay.whole_file_percent` of it; new files whole; deleted files named as deleted.
-  It is sent after the cached prefix, so the prefix stays cacheable.
+  It is sent after the cached prefix, so the prefix stays cacheable. A diff keeps line boundaries: an unterminated
+  last line is followed by GNU diff's `\ No newline at end of file` marker.
+- **The cache boundary.** Requests use explicit caching (`prompt_cache_options.mode = "explicit"`) with one
+  `prompt_cache_breakpoint` on the content block that holds the instructions and the snapshot. The overlay and the
+  question are later messages, after the breakpoint, so every question on a snapshot reads the same cache entry.
+  The implicit breakpoint is not used: it would sit after the question.
 - **Which snapshot answers a question.** Among the snapshots of the configured model whose cache the ledger
   predicts alive, the one with the smallest overlay for this checkout; if that overlay is within both limits it is
   used. Otherwise (no live snapshot, every overlay over a limit, or the overlay disabled and anything changed) a new
-  snapshot is built from this checkout and used with an empty overlay.
+  snapshot is built from this checkout and used with an empty overlay. When no cache is predicted alive but a
+  stored snapshot has exactly this checkout's files, its stored prefix is used instead of rendering the same one
+  again.
 - The base branch moving does not rebuild anything by itself; several snapshots may coexist for branches on
   different bases; a snapshot is never replaced, its provider cache simply expires. Snapshot directories unused for
-  7 days are removed.
+  7 days are removed. Publishing a snapshot, marking the chosen one as used and cleanup share a lock per corpus
+  directory, so cleanup never removes a snapshot a question has just chosen.
 - A snapshot built from a checkout with unfinished edits becomes a base that other checkouts diff against. That
   stays correct, at the price of a slightly larger overlay.
 - **Token counts** have no tokenizer dependency: bytes divided by 4, replaced by the measured ratio (bytes sent /
@@ -254,11 +274,14 @@ All OpenAI specifics are in [`src/cag_mcp/provider.py`](src/cag_mcp/provider.py)
 `openai` SDK (3.60.0) types and the OpenAI documentation on 2026-11-28:
 
 - Confirmed in the SDK types: `prompt_cache_options.ttl` accepts `"30m"` and `"12h"`; `prompt_cache_options.prewarm`
-  exists; `prompt_cache_options.mode = "explicit"` without breakpoints disables caching (used by the benchmark's
-  no-cache system); `usage.input_tokens_details.cached_tokens`, `.cache_write_tokens` and
-  `.cache_write_tokens_details.ttl_30m_tokens` / `.ttl_12h_tokens` exist.
+  exists; `prompt_cache_options.mode` is `implicit` (the default, one implicit breakpoint after the latest message)
+  or `explicit` (only the `prompt_cache_breakpoint`s on `input_text` blocks, up to four per request; none disables
+  caching, which the benchmark's no-cache system uses); `usage.input_tokens_details.cached_tokens`,
+  `.cache_write_tokens` and `.cache_write_tokens_details.ttl_30m_tokens` / `.ttl_12h_tokens` exist.
 - Confirmed in the docs: write prices 1.25x (30m) and 2.5x (12h) instead of input, minimum cacheable prompt 1,024
-  tokens, the prices above, and reasoning efforts `none, low, medium, high, xhigh, max` for both models.
+  tokens, uncached input = `input_tokens - cached_tokens - cache_write_tokens`, the prices above, the long-prompt
+  rate above 272,000 input tokens (2x input and cache, 1.5x output, on both model pages), and reasoning efforts
+  `none, low, medium, high, xhigh, max` for both models.
 
 Not confirmed, to be checked by `research/cache_ttl/run.py --smoke` and the research run:
 
@@ -266,11 +289,10 @@ Not confirmed, to be checked by `research/cache_ttl/run.py --smoke` and the rese
   page does not mention them;
 - whether a read extends a 12h entry: the guide documents only that a 30m read on a 12h entry keeps the later of
   the existing expiry and 30 minutes after the read;
-- a long-prompt surcharge above 272,000 input tokens: neither the guide nor the model page mentions one;
 - that `none` is accepted at request time (the model page lists it; `--smoke` tries `none`, `minimal`, `low`,
   `medium` and reports the first accepted);
-- whether `cached_tokens` and `cache_write_tokens` are both counted inside `input_tokens`: cag-mcp assumes so and
-  computes uncached tokens as `input - cached - written`.
+- how the provider matches a request against entries written at other breakpoints (the S3 and S4 canaries of the
+  research measure it); the offline fake reads only an entry that ends exactly at one of the request's breakpoints.
 
 ## Cache research harness
 

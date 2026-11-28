@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import os
+import re
 import subprocess
 import tomllib
 from dataclasses import dataclass, field
@@ -14,6 +15,7 @@ PROJECT_FILE = ".cag-mcp.toml"
 CREDENTIAL_KEYS = ("provider", "api_key", "url")
 PROVIDERS = ("openai", "fake")  # "fake" is the offline test provider, see provider.FakeClient
 CACHE_TTLS = ("30m", "12h")
+CORPUS_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")  # a single path component under state_dir
 
 DEFAULTS: dict[str, Any] = {
     "provider": "openai",
@@ -192,6 +194,14 @@ def _check_prices(prices: dict[str, Any], where: str) -> dict[str, dict[str, flo
     return out
 
 
+def _merge_prices(base: dict[str, dict[str, float]], top: dict[str, dict[str, float]]) -> dict[str, dict[str, float]]:
+    """Per model and per key, so a later file that sets only `output` keeps an earlier `input`."""
+    out = {model: dict(table) for model, table in base.items()}
+    for model, table in top.items():
+        out[model] = out.get(model, {}) | table
+    return out
+
+
 def load_config(project_root: Path, env: dict[str, str] | None = None) -> Config | None:
     """Resolve every corpus of the project. None when the project has no project file."""
     env = dict(os.environ if env is None else env)
@@ -217,14 +227,19 @@ def load_config(project_root: Path, env: dict[str, str] | None = None) -> Config
 
     base = _merge(DEFAULTS, user, str(user_path))
     base = _merge(base, project, PROJECT_FILE)
-    prices = _check_prices(user_prices, str(user_path)) | _check_prices(project_prices, PROJECT_FILE)
+    prices = _merge_prices(_check_prices(user_prices, str(user_path)), _check_prices(project_prices, PROJECT_FILE))
 
     resolved = {}
     for name, table in corpora.items():
         where = f"{PROJECT_FILE} [corpus.{name}]"
         if not isinstance(table, dict):
             raise ConfigError(f"{where}: must be a table")
+        if not CORPUS_NAME.fullmatch(name):
+            raise ConfigError(f"{PROJECT_FILE}: corpus name `{name}` must match {CORPUS_NAME.pattern}")
         table = dict(table)
+        corpus_prices = table.pop("prices", {})
+        if not isinstance(corpus_prices, dict):
+            raise ConfigError(f"{where}: `prices` must be a table")
         include = table.pop("include", None)
         exclude = table.pop("exclude", [])
         for key in CREDENTIAL_KEYS:
@@ -236,7 +251,8 @@ def load_config(project_root: Path, env: dict[str, str] | None = None) -> Config
         if not include:
             raise ConfigError(f"{where}: `include` is required")
         merged = _merge(base, table, where)
-        resolved[name] = _settings(name, include, exclude, merged, env, prices, where)
+        corpus_prices = _merge_prices(prices, _check_prices(corpus_prices, where))
+        resolved[name] = _settings(name, include, exclude, merged, env, corpus_prices, where)
     return Config(project_root=project_root, project_file=project_file, corpora=resolved)
 
 

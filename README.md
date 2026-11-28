@@ -311,7 +311,13 @@ Not confirmed, to be checked by `research/cache_ttl/run.py --smoke` and the rese
 - that `none` is accepted at request time (the model page lists it; `--smoke` tries `none`, `minimal`, `low`,
   `medium` and reports the first accepted);
 - how the provider matches a request against entries written at other breakpoints (the S3 and S4 canaries of the
-  research measure it); the offline fake reads only an entry that ends exactly at one of the request's breakpoints.
+  research measure it); the offline fake reads only an entry that ends exactly at one of the request's breakpoints;
+- that `responses.input_tokens.count` (in the SDK types) counts a request as its billed `input_tokens` do and bills
+  nothing, and whether its count of the developer message alone equals the tokens up to that message's last
+  breakpoint or adds framing after it. The research and the benchmark's overlay table use that count as the size of
+  a cached prefix (a request covered its whole prefix only when its cached plus written tokens reach it); if the
+  provider adds framing, no request reaches it and every whole-prefix conclusion stays undecided. The fake counts
+  exactly the tokens up to the breakpoint.
 
 ## Cache research harness
 
@@ -342,7 +348,10 @@ gone at others: agreement on one state alone (four double misses, say) does not 
 the other; with no counted pair it reports insufficient data. The extension questions (S2 and the B arms) run
 one trial per end point (13 h, 23 h), each on its own salt: the write(s), the read at 11 h, one terminal read. Each
 trial has a control on its own salt with the same writes and the terminal read alone, so no other request touches
-either entry before its terminal read.
+either entry before its terminal read. In S3 an end point counts only when, in each arm it uses, the separate short
+write wrote its whole prefix and the long write read that whole entry and wrote the rest up to its own breakpoint: a
+long write that wrote both boundaries after the short write failed leaves entries of another history, so the arms
+would no longer differ only by the early read. S4 writes no short prefix on its own by design.
 
 The schedule is persisted in `schedule.json`. Before a step's requests go out, a `pending` line with the guard's
 worst-case estimate is appended to `records.jsonl`; after them, one record per copy (S7 sends five). On restart the
@@ -370,18 +379,19 @@ across the whole range; it rounds only for display, where the age shows as `a to
 that spans the minimum counts neither as within it nor past it, and a miss that may lie within the minimum is
 reported as such, not as an early death.
 
-A request reached its breakpoint when its ordinary input (input less cached and written tokens) fits in what can
-follow that breakpoint: the bytes of its tail (the question, and the overlay of an S6 tail), since a token is at least
-one byte, plus 256 tokens for the framing of the messages and a cache that might stop short of the breakpoint by less
-than one block (a cautious choice of the harness, not a provider fact; `TAIL_SLACK_TOKENS` in `provider.py`). That is
-the only evidence of where the breakpoint lies that does not depend on other requests: requests that all stop equally
-short of their breakpoints look alike, so no comparison among them can certify one. A read counts as having read its
-whole entry only when some observed request of its probe and prefix, up to and including the read itself, reached
-its breakpoint, and the read's cached tokens reach the most that any of those requests and any earlier observed write
-of the prefix covered (cached plus written tokens; a later write that covers fewer tokens does not shrink the
-prefix, and the largest observed write is a lower bound). An S4 short read, whose prefix is never written on its own,
-is thus shown whole only by its own usage: cached tokens and no more ordinary input than its tail allows. A read with
-no such request has unknown coverage and is not counted as a whole-entry read. An original write counts (for the
+Before a step's requests, the harness asks the provider to count the input tokens of the request cut after its
+prefix (`responses.input_tokens.count` with the developer message alone, no tail; the endpoint bills nothing) and
+records the count as `breakpoint_tokens`. The prefix is tokenized alike in both, so the count is at least the number of
+tokens up to the last breakpoint. A request reached its breakpoint only when its cached plus written tokens reach that
+count; any framing the provider counts after the breakpoint only makes the count unreachable, and every conclusion that
+needs a whole entry then stays undecided. Usage alone never shows it: the same counters come from a whole prefix and
+a tail or from a shorter cached span and more uncached input, so neither the uncached input nor a comparison among
+requests (which can all stop equally short) certifies a breakpoint. A read counts as having read its whole entry only
+when some observed request of its probe and prefix, up to and including the read itself, reached the count, and the
+read's cached tokens reach it too. Otherwise its coverage is undecided, and its line gives the raw counters and the
+bounds that were observed: at least the most any request of the prefix read or wrote (a later request that covers
+fewer tokens does not shrink it) and at most the count. An S4 short read, whose prefix is never written on its own,
+is thus shown whole only by its own usage against its own count. An original write counts (for the
 lifetime, the canary, the extension controls and the prewarm comparison) only when it reached its breakpoint: a write
 that stopped short leaves an entry of another size than the one tested, not comparable with the other arm's. A read whose entry was not read
 has no cached tokens, or exactly what an earlier request of a shorter prefix of the probe left (the 5k start of an S3
@@ -453,7 +463,7 @@ observed, or when a request of
 the probe was replayed after an interrupted attempt or failed after it may have reached the provider at or before
 that tail (the entry it read may come from the lost write); a tail that missed and wrote the prefix past the
 documented 12 h minimum is reported as a possibly expired prefix, not as a write caused by the tail, and one that
-wrote fewer tokens than the largest observed write of the prefix left is reported as a partial write, which does not
+wrote without reaching the count of its prefix is reported as a partial write, which does not
 show that a tail bills the whole prefix again. S7 reports only
 what the usage and the clock show: how many copies succeeded, failed, billed a write and read from the cache, and how
 many copies overlapped every other copy in time, how many did not overlap at least one other, and for how many this

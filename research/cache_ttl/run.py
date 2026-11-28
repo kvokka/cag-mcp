@@ -280,6 +280,7 @@ class Runner:
         self.spent = 0.0
         self._lock = threading.Lock()  # the parallel copies of S7 add to `spent` at once
         self.keeps_cache = False  # only a dry run's schedule persists the fake's cache; a smoke check never does
+        self.sizes: dict[tuple, int] = {}  # (prefix key, breakpoints) -> the provider's count of the prefix alone
 
     @property
     def state_path(self) -> Path:
@@ -432,6 +433,9 @@ class Runner:
             if planned > self.clock():
                 self.sleep(planned - self.clock())
             req = self.request(state["run_id"], step)
+            size_key = (prefix_key(step), tuple(step.get("breaks") or ()))
+            if size_key not in self.sizes and (n := provider.prefix_tokens(self.client, req, self.api_key)) is not None:
+                self.sizes[size_key] = n
             try:
                 estimate = self.guard(req, step["n"], f"step {step['id']}")
             except GuardStop as e:
@@ -478,6 +482,8 @@ class Runner:
                         "ttl": step["ttl"],
                         "prefix_tokens": sum(tok for _, tok in step["prefix"]),
                         "breakpoints": step.get("breaks") or [len(step["prefix"])],
+                        # the independent bound on the tokens up to the last breakpoint (`provider.prefix_tokens`)
+                        "breakpoint_tokens": self.sizes.get(size_key),
                         "planned_utc": _iso(planned),
                         "actual_utc": _iso(ts),
                         "actual_ts": ts,
@@ -596,34 +602,35 @@ def _plain(u: dict[str, Any]) -> int:
 
 
 def _reached(r: dict[str, Any]) -> bool:
-    """Whether the successful request `r` read or wrote everything up to its last breakpoint, shown independently of
-    any other request: its ordinary input fits in what can follow that breakpoint (`provider.tail_token_bound`: the
-    tail's bytes, as a token is at least one byte, plus a fixed slack). A request with more ordinary input left part of
-    its prefix neither read nor written, however many requests did the same."""
-    u = r.get("usage") or {}
-    if "error" in r or "input" not in u:
+    """Whether the successful request `r` read or wrote everything up to its last breakpoint: its cached plus written
+    tokens reach the provider's count of its prefix alone (`breakpoint_tokens`, from `provider.prefix_tokens`), which
+    is at least the size of that breakpoint, so reaching it leaves no prefix token uncovered. Uncached input alone
+    cannot show this: the same usage comes from a whole prefix and a tail or from a shorter cached span and more
+    uncached input. Without a count nothing is shown."""
+    u, size = r.get("usage") or {}, r.get("breakpoint_tokens")
+    if "error" in r or "input" not in u or size is None:
         return False
-    return _plain(u) <= provider.tail_token_bound([OVERLAY, TAIL] if r["action"] == "tail" else [TAIL], False)
+    return u["cached"] + u["written"] >= size
 
 
 def _coverage(r: dict[str, Any], rows: list[dict[str, Any]]) -> tuple[int | None, str]:
     """The tokens up to `r`'s breakpoint that a whole-entry read takes, and where that number comes from; None (with
-    the reason) when no observed request of its probe and prefix up to `r` (`r` included) reached its breakpoint
-    (`_reached`), the only independent evidence of where the breakpoint lies.
+    the bounds that were observed) when no observed request of its probe and prefix up to `r` (`r` included) reached
+    the provider's count of the prefix (`_reached`), the only independent evidence of the breakpoint's size.
 
-    With such evidence, the number is the most that any of them covered: the cached plus written tokens of every
-    earlier observed write of the prefix (a lower bound: a later write that covers fewer tokens does not shrink the
-    prefix) and of every request that reached the breakpoint, `r` itself among them.
+    Otherwise the size lies between the most that any of them covered (cached plus written: a lower bound, which a
+    later request that covers fewer tokens does not shrink) and that count (an upper bound), and is undecided.
     """
-    earlier = [x for x in _before(r, rows) if x["prefix_key"] == r["prefix_key"]]
-    proof = [x for x in earlier + [r] if _reached(x)]
-    if not proof:
-        return None, "no observed request of its prefix is shown to have reached its breakpoint"
-    writes = [x for x in earlier if x["usage"]["written"]]
-    cover = max(x["usage"]["cached"] + x["usage"]["written"] for x in writes + proof)
-    if any(x["usage"]["cached"] + x["usage"]["written"] == cover for x in writes):
-        return cover, "the largest observed write of its prefix left"
-    return cover, "it read or wrote up to its breakpoint"
+    same = [x for x in _before(r, rows) if x["prefix_key"] == r["prefix_key"]] + [r]
+    if proof := [x for x in same if _reached(x)]:
+        return proof[0]["breakpoint_tokens"], "counted up to its breakpoint"
+    reach = max((x["usage"]["cached"] + x["usage"]["written"] for x in same if "usage" in x), default=0)
+    count = r.get("breakpoint_tokens")
+    bound = f"at most {count:,} by the provider's count of the prefix alone" if count is not None else "never counted"
+    return None, (
+        f"no observed request of its prefix reached the size of its breakpoint, which is at least {reach:,} (the most "
+        f"any of them read or wrote) and {bound}"
+    )
 
 
 def _state(r: dict[str, Any], rows: list[dict[str, Any]]) -> str:
@@ -656,7 +663,7 @@ def _cover(r: dict[str, Any], rows: list[dict[str, Any]]) -> str:
         return (
             f"cached {u['cached']:,}, written {u['written']:,}; {source}, so whether it read the whole entry is unknown"
         )
-    return f"cached {u['cached']:,} of the {cover:,} {source}, written {u['written']:,}"
+    return f"cached {u['cached']:,} of the {cover:,} tokens {source}, written {u['written']:,}"
 
 
 def _mark_lost(records: list[dict[str, Any]]) -> None:
@@ -775,6 +782,24 @@ def _wrote(rows: list[dict[str, Any]], read: dict[str, Any]) -> bool:
     )
 
 
+def _unprepared(rows: list[dict[str, Any]]) -> str | None:
+    """Why an S3 B arm's entries were not prepared as planned, or None: its separate short write must have written its
+    whole prefix, and its long write must have read that whole entry and written the rest up to its own breakpoint.
+    A long write that wrote both boundaries after the short write failed leaves entries of another history (written
+    together, not by separate writes), so the trial and its control no longer differ only by the early read. S4 never
+    writes the short prefix on its own, and S2 has one prefix: neither is checked here."""
+    if not rows or rows[0]["scenario"] != "S3":
+        return None
+    writes = [r for r in rows if r["action"] == "write" and "error" not in r and not r.get("retry")]
+    short = [r for r in writes if "+" not in r["prefix_key"] and r["usage"]["written"] and _reached(r)]
+    if not short:
+        return "its separate short write was not observed to write its whole prefix"
+    left = short[0]["usage"]["cached"] + short[0]["usage"]["written"]
+    if not any("+" in r["prefix_key"] and _reached(r) and r["usage"]["cached"] >= left for r in writes):
+        return "its long write was not observed to read the whole short entry and write the rest up to its breakpoint"
+    return None
+
+
 def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tuple[str, str]:
     """One end point of an extension trial: (`extends`, `same`, `gone` or `unknown`, what was observed).
 
@@ -802,6 +827,8 @@ def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tup
             "unknown",
             f"{at}: no billed write of the tested prefix that reached its breakpoint was recorded for the trial.",
         )
+    if why := _unprepared(trial):
+        return "unknown", f"{at}: in the trial {why}, so its entries are not those the plan compares."
     if e["usage"]["written"] and e["prefix_key"] == t["prefix_key"]:
         return "unknown", f"{at}: the {what} wrote the entry again; the terminal read does not see the original write."
     if _state(e, trial) == "partial":
@@ -848,6 +875,8 @@ def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tup
             f"{at}: {seen}; no billed write of the tested prefix that reached its breakpoint was recorded for the "
             "control.",
         )
+    if why := _unprepared(control):
+        return "unknown", f"{at}: {seen}; in the control {why}, so it is not a control of the same writes."
     seen += f"; the control without the {what} was [{_hit(c)}] at {_h(c)}"
     c_lo, c_hi = _ages(c)
     gap = (t_lo - c_hi, t_hi - c_lo)  # how much older the trial's hit was than the control
@@ -1189,10 +1218,9 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
                     if state == "full"
                     else "nothing was read from or written to the cache."
                     if not u["written"]
-                    else f"it wrote {u['written']:,} tokens, less than the {cover:,} the largest observed write of the "
-                    "prefix left: a partial write, which does not show that a tail bills the whole prefix again."
-                    if u["written"]
-                    < cover  # never None here: the earlier write that reached its breakpoint measures it
+                    else f"it wrote {u['written']:,} tokens and did not reach the {cover:,} tokens counted up to its "
+                    "breakpoint: a partial write, which does not show that a tail bills the whole prefix again."
+                    if not _reached(r)  # `cover` is never None here: the earlier write that reached it measures it
                     else f"the prefix was written again {_h(r)} after its observed write, "
                     f"{'past' if ages[0] >= ttl else 'possibly past'} the documented 12h minimum: it may simply have "
                     "expired, so this does not show that appending a tail bills it again."

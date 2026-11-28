@@ -4,7 +4,6 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import httpx2 as httpx
 import openai
@@ -346,6 +345,7 @@ def rec(
         "actual_ts": START + hours * research.H,
         "actual_utc": research._iso(START + hours * research.H),
         "prefix_tokens": tokens,
+        "breakpoint_tokens": tokens,  # the provider's count of the prefix alone: a whole read or write reaches it
         "prefix_key": probe,
         "ttl": "12h",
         "usage": usage,
@@ -356,10 +356,14 @@ def rec(
 def trial(probe: str, end: float, early: dict | None, term: dict | None, ctl: dict | None, ctl_age=None, **kw):
     """Reads of one extension end point: the trial's early and terminal reads and its control's terminal read; each
     dict holds the usage of a read (None: no record)."""
-    out = [  # each arm's original write of the prefix its terminal read reads
-        rec(p, "write", 0, written=55_000, planned=0, prefix_key=(d or {}).get("prefix_key", p))
-        for p, d in ((f"{probe}-{end:g}h", term), (f"{probe}-ctl-{end:g}h", ctl))
-    ]
+    out = []  # each arm's original write of the prefix its terminal read reads
+    for p, d in ((f"{probe}-{end:g}h", term), (f"{probe}-ctl-{end:g}h", ctl)):
+        key = (d or {}).get("prefix_key", p)
+        if p.startswith("S3") and "+" in key:  # S3 B: the separate short write, then the long write that reads it
+            out.append(rec(p, "write", 0, written=5_000, tokens=5_000, planned=0))
+            out.append(rec(p, "write", 0, cached=5_000, written=50_000, planned=0, prefix_key=key))
+        else:
+            out.append(rec(p, "write", 0, written=55_000, planned=0, prefix_key=key))
     if early is not None:
         out.append(rec(f"{probe}-{end:g}h", "read", 11, planned=11, **early, **kw.get("early_kw", {})))
     if term is not None:
@@ -616,7 +620,7 @@ def shaped_runner(run_dir: Path, lifetime_h, refresh_h: float | None):
                 fake.cache[key] = (keep, ttl)
         return out
 
-    fake.responses = SimpleNamespace(create=shaped)
+    fake.responses.create = shaped
     return research.Runner(run_dir, fake, "gpt-6-luna", 10.0, clock, clock.sleep, dry_run=True)
 
 
@@ -980,6 +984,13 @@ class Failing:
     def __init__(self, error):
         self.error, self.calls, self.responses = error, [], self
 
+    @property
+    def input_tokens(self):
+        return self
+
+    def count(self, **request):  # the count endpoint fails alike; a NO_USAGE client counts nothing either
+        raise self.error if isinstance(self.error, Exception) else openai.APIConnectionError(request=REQUEST)
+
     def create(self, **request):
         self.calls.append(request)
         if self.error is NO_USAGE:
@@ -1275,11 +1286,14 @@ def test_lifetime_and_prewarm_inferences_hold_across_the_write_span():
 
 def test_a_partial_read_is_never_a_whole_entry_hit():
     # S6: the tail read 1,024 of the 54,990 tokens the write left and wrote the rest again.
-    s6 = [rec("S6", "write", 0, written=54_990), rec("S6", "tail", 0.5, cached=1_024, written=53_966, uncached=0)]
+    s6 = [
+        rec("S6", "write", 0, written=54_990, tokens=54_990),
+        rec("S6", "tail", 0.5, cached=1_024, written=53_966, uncached=0, tokens=54_990),
+    ]
     line = next(x for x in research.implications("S6", s6) if x.startswith("tail"))
     assert (
-        "it is not shown to have read the whole prefix (cached 1,024 of the 54,990 the largest observed write of its "
-        "prefix left, written 53,966)" in line
+        "it is not shown to have read the whole prefix (cached 1,024 of the 54,990 tokens counted up to its "
+        "breakpoint, written 53,966)" in line
     )
     assert "the prefix was read" not in line
     s6[1]["usage"] |= {"cached": 54_990, "written": 0}  # the whole-prefix control
@@ -1294,8 +1308,7 @@ def test_a_partial_read_is_never_a_whole_entry_hit():
     for t in (1, 6):
         assert pair_line(lines, t).endswith(
             "a read is not shown to have taken its whole entry (not counted: the long read is not shown to have taken "
-            "its whole entry (cached 30,000 of the 55,000 the largest observed write of its prefix left, "
-            "written 25,000))."
+            "its whole entry (cached 30,000 of the 55,000 tokens counted up to its breakpoint, written 25,000))."
         )
     assert pair_line(lines, 18).endswith(": agree (both gone).")
     assert any("2 of 4 scheduled pairs" in x and "insufficient data" in x for x in lines)
@@ -1361,7 +1374,7 @@ def s4_runner(run_dir: Path, short_cached, shortfall: int = 0):
             d.cache_write_tokens_details.ttl_12h_tokens = d.cache_write_tokens_details.ttl_30m_tokens = 0
         return out
 
-    r.client.responses = SimpleNamespace(create=shaped)
+    r.client.responses.create = shaped
     assert r.run({"S4"}) == 0
     return section((run_dir / "REPORT.md").read_text(), "S4")
 
@@ -1373,7 +1386,8 @@ def test_an_s4_short_read_needs_independent_evidence_that_it_read_its_whole_pref
         line = next(x for x in text.splitlines() if x.startswith(f"- A, planned {t:g} h"))
         assert (
             "(not counted: the short read is not shown to have taken its whole entry (cached 1,024, written 0; no "
-            "observed request of its prefix is shown to have reached its breakpoint" in line
+            "observed request of its prefix reached the size of its breakpoint, which is at least 1,024 (the most any "
+            "of them read or wrote) and at most 4,995 by the provider's count of the prefix alone" in line
         )
     assert "stand in" not in text and "A: 0 of 4 scheduled pairs are complete and valid" in text
     verdict = next(x for x in text.splitlines() if x.startswith("- B: end point 13 h"))
@@ -1391,11 +1405,13 @@ def test_an_s4_short_read_needs_independent_evidence_that_it_read_its_whole_pref
     assert line.endswith("disagree.")
 
 
-def test_s4_requests_that_all_stop_short_of_their_breakpoints_count_for_nothing(tmp_path: Path):
-    # Every long request that reads or writes leaves 3,978 tokens of its prefix uncached, and every short read caches
-    # its prefix less as much (about 1,024 of 5,002): all requests are equally incomplete, so comparing them with one
-    # another (the smallest uncached input) cannot show that any reached its breakpoint.
-    text = s4_runner(tmp_path / "short", lambda inp, prefix: prefix, shortfall=3_978)
+@pytest.mark.parametrize("shortfall", [3_978, 200])
+def test_s4_requests_that_all_stop_short_of_their_breakpoints_count_for_nothing(tmp_path: Path, shortfall: int):
+    # Every long request that reads or writes leaves `shortfall` tokens of its prefix uncached, and every short read
+    # caches its prefix less as much (3,978: about 1,024 of 5,002): all requests are equally incomplete, and 200 tokens
+    # fit in what a tail could hold, so neither comparing them nor their uncached input shows that any reached its
+    # breakpoint; only the provider's count of the prefix alone does.
+    text = s4_runner(tmp_path / "short", lambda inp, prefix: prefix, shortfall=shortfall)
     for t in (1, 6, 12.5, 18):
         line = next(x for x in text.splitlines() if x.startswith(f"- A, planned {t:g} h"))
         assert "(not counted: no billed original write that reached its breakpoint was recorded)." in line
@@ -1417,9 +1433,9 @@ def test_a_partial_tail_write_neither_rebills_nor_shrinks_the_prefix():
     rewrote = rec("S6", "tail", 0.5, written=1_024, uncached=0)  # wrote just 1,024 tokens
     read = rec("S6", "tail", 1, cached=1_024, uncached=0)  # then read just those 1,024
     lines = [x for x in research.implications("S6", [write, rewrote, read]) if x.startswith("tail")]
-    assert "it wrote 1,024 tokens, less than the 55,000 the largest observed write of the prefix left" in lines[0]
+    assert "it wrote 1,024 tokens and did not reach the 55,000 tokens counted up to its breakpoint" in lines[0]
     assert "billed again" not in lines[0]
-    assert "it is not shown to have read the whole prefix (cached 1,024 of the 55,000 the largest" in lines[1]
+    assert "it is not shown to have read the whole prefix (cached 1,024 of the 55,000 tokens counted" in lines[1]
     assert "the prefix was not billed again" not in lines[1]
     # the controls: a tail that writes the whole prefix again, and one that reads all of it
     rewrote["usage"]["written"], read["usage"]["cached"] = 55_000, 55_000
@@ -1437,19 +1453,24 @@ def test_a_partial_rewrite_does_not_date_the_entry_at_the_breakpoint():
     assert research._write_span([write, partial], step, (0, 0)) == (partial["actual_ts"], partial["actual_ts"])
 
 
-def test_a_write_short_of_its_breakpoint_is_no_original_write_and_no_rebill():
-    # S2: the trial wrote and read 1,024 of 55,007 input tokens, its control wrote all 55,000: not comparable.
-    rows = trial("S2", 13, {"cached": 1_024, "tokens": 55_007}, {"cached": 1_024, "tokens": 55_007}, MISS)
-    rows[0]["usage"] |= {"input": 55_007, "written": 1_024}
+@pytest.mark.parametrize("cover", [1_024, 54_800])
+def test_a_write_short_of_its_breakpoint_is_no_original_write_and_no_rebill(cover: int):
+    # Every partial request below covers `cover` of the 55,000 tokens up to its breakpoint; 54,800 leaves 200 uncached
+    # prefix tokens, few enough to pass for a tail.
+    rest = 55_000 - cover
+    # S2: the trial wrote and read `cover` of 55,007 input tokens, its control wrote all 55,000: not comparable.
+    part = {"cached": cover, "tokens": 55_007, "breakpoint_tokens": 55_000}
+    rows = trial("S2", 13, part, part, MISS)
+    rows[0]["usage"] |= {"input": 55_007, "written": cover}
     text = s2(rows)
     assert "no billed write of the tested prefix that reached its breakpoint was recorded for the trial" in text
     assert "supports extension" not in text and "did not restart" not in text
     assert "The read at 11 h supports extension" in s2(trial("S2", 13, FULL, FULL, MISS))  # the whole-write control
     # S6: the original write, the first tail's write and the second tail's read all cover 1,024 of 55,000 tokens.
     s6 = [
-        rec("S6", "write", 0, written=1_024),
-        rec("S6", "tail", 0.5, written=1_024, uncached=53_976),
-        rec("S6", "tail", 1, cached=1_024, uncached=53_976),
+        rec("S6", "write", 0, written=cover),
+        rec("S6", "tail", 0.5, written=cover, uncached=rest),
+        rec("S6", "tail", 1, cached=cover, uncached=rest),
     ]
     lines = [x for x in research.implications("S6", s6) if x.startswith("tail")]
     assert all("no earlier write of the prefix that reached its breakpoint was observed" in x for x in lines)
@@ -1460,14 +1481,65 @@ def test_a_write_short_of_its_breakpoint_is_no_original_write_and_no_rebill():
     assert "the prefix was billed again as a write within the documented minimum" in lines[0]
     assert "the prefix was not billed again as a write" in lines[1]
     # S5-live: after a whole write, the prewarm read nothing and wrote 1,024 of 55,000 tokens.
-    live = [rec("S5-live", "write", 0, written=55_000), rec("S5-live", "prewarm", 1, written=1_024)]
+    live = [rec("S5-live", "write", 0, written=55_000), rec("S5-live", "prewarm", 1, written=cover)]
     line = next(x for x in research.implications("S5", live) if x.startswith("S5-live prewarm ["))
-    assert "it wrote 1,024 tokens but is not shown to have reached its breakpoint" in line
+    assert f"it wrote {cover:,} tokens but is not shown to have reached its breakpoint" in line
     assert "wrote it again" not in line and "wrote a new one" not in line
     live[1]["usage"]["written"] = 55_000  # the control: a prewarm that wrote the whole entry again
     line = next(x for x in research.implications("S5", live) if x.startswith("S5-live prewarm ["))
     assert "within the documented minimum: it found no entry and wrote it again" in line
     # S1: a read after a write of 1,024 of 55,000 tokens is left out of the lifetime of a 55,000-token entry.
-    s1 = [rec("S1-55k-6h", "write", 0, written=1_024), rec("S1-55k-6h", "read", 6, cached=1_024)]
+    s1 = [rec("S1-55k-6h", "write", 0, written=cover), rec("S1-55k-6h", "read", 6, cached=cover)]
     text = " ".join(research.implications("S1", s1))
     assert "1 reads (S1-55k-6h) are left out of the lifetime" in text and "No read missed" not in text
+
+
+def test_the_same_usage_is_a_whole_prefix_only_against_the_providers_count(tmp_path: Path):
+    # Every request of the trial read or wrote 54,800 of 55,007 input tokens: either a whole 54,800-token prefix and
+    # a 207-token tail, or a 55,000-token prefix that left 200 tokens uncached. No bound on the uncached input can tell
+    # the two apart; the provider's count of the prefix alone (`breakpoint_tokens`) decides, and without it nothing is
+    # decided.
+    def report(count: int | None) -> str:
+        rows = trial("S2", 13, {"cached": 54_800}, {"cached": 54_800}, MISS)
+        for r in rows:
+            if r["probe"] == "S2-13h":
+                r["usage"]["input"], r["breakpoint_tokens"] = 55_007, count
+        rows[0]["usage"]["written"] = 54_800
+        return s2(rows)
+
+    assert "The read at 11 h supports extension" in report(54_800)
+    for count in (55_000, None):
+        text = report(count)
+        assert "no billed write of the tested prefix that reached its breakpoint was recorded for the trial" in text
+        assert "supports extension" not in text and "did not restart" not in text
+    # the runner records the count of each request's prefix alone, as the fake bills its whole prefix
+    r, _ = runner(tmp_path)
+    assert r.run({"S2"}) == 0
+    rows = [x for x in records(r.run_dir) if "error" not in x]
+    assert rows and all(x["usage"]["cached"] + x["usage"]["written"] == x["breakpoint_tokens"] for x in rows)
+
+
+def test_an_s3_arm_whose_entries_were_written_together_is_no_control_of_separate_writes(tmp_path: Path, monkeypatch):
+    # Each S3 B trial's separate short write is refused, so its long write writes both boundaries at once; such
+    # entries live 24 h in this fake, the controls' separately written ones 12 h, and no read refreshes anything.
+    call = research.Runner.call
+
+    def refuse_trial_short_writes(self, req, estimate, timed=False):
+        key, blocks = req["prompt_cache_key"], req["input"][0]["content"]
+        if "-S3B-" in key and "-S3B-ctl-" not in key and len(blocks) == 1 and self.clock() < START + 60:
+            now = self.clock()
+            return {"error": "provider error 400: refused", "seconds": 0.0, "sent_ts": now, "done_ts": now}
+        return call(self, req, estimate, timed)
+
+    lifetime = lambda key: 24 if "-S3B-" in key and "-S3B-ctl-" not in key else 12  # noqa: E731
+    monkeypatch.setattr(research.Runner, "call", refuse_trial_short_writes)
+    r = shaped_runner(tmp_path / "joint", lifetime, None)
+    assert r.run({"S3"}) == 0
+    text = section((r.run_dir / "REPORT.md").read_text(), "S3")
+    assert "in the trial its separate short write was not observed to write its whole prefix" in text
+    assert "supports extension" not in text and "Extension is inconclusive" in text
+    # the control: the same lifetimes with both planned writes in every arm
+    monkeypatch.setattr(research.Runner, "call", call)
+    r = shaped_runner(tmp_path / "separate", lifetime, None)
+    assert r.run({"S3"}) == 0
+    assert "B: The short read at 11 h supports extension" in (r.run_dir / "REPORT.md").read_text()

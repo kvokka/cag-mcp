@@ -76,7 +76,7 @@ class FakeClient:
         self.cache: dict[tuple[str, str | None, str], tuple[float, str]] = {}
         self.calls: list[dict[str, Any]] = []
         self._lock = threading.Lock()
-        self.responses = SimpleNamespace(create=self._create)
+        self.responses = SimpleNamespace(create=self._create, input_tokens=SimpleNamespace(count=self._count))
 
     def dump(self) -> list[list[Any]]:
         """The cache as JSON rows, for `load` in a later process."""
@@ -100,6 +100,11 @@ class FakeClient:
         if options.get("mode") != "explicit":
             out = out[-3:] + ([(text, request_ttl)] if not out or out[-1][0] != text else [])
         return out[-4:]
+
+    def _count(self, **request: Any) -> Any:
+        """`responses.input_tokens.count`: the tokens of the input, counted as `_create` counts its cacheable text."""
+        text = "".join(b["text"] for b in blocks_of(request))
+        return SimpleNamespace(object="response.input_tokens", input_tokens=tokens(text))
 
     def _create(self, **request: Any) -> Any:
         texts = [b["text"] for b in blocks_of(request)]

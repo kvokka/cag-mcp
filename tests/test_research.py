@@ -567,20 +567,25 @@ def test_a_15h_natural_lifetime_refreshed_only_by_long_reads_is_not_attributed_t
         assert "A read extends" not in section(report, sid)
 
 
+UNDECIDED = "no ground to change `cache_read_extends_ttl` from its default `false`"
+
+
 def test_an_independent_comparison_shows_a_read_that_extends_the_entry(tmp_path: Path, monkeypatch):
-    # Entries live 12.1 h and a read restarts the full lifetime: the trial is still whole 12 h after the read.
+    # Entries live 12.1 h and a read restarts the full lifetime: the trial is still whole 12 h after the read, which
+    # the report gives as the observed survival interval without deciding the full-reset setting.
     r = natural_lifetime_runner(tmp_path / "reset", monkeypatch, 12.1, read_extends=True)
     assert r.run({"S2"}) == 0
     text = section((tmp_path / "reset" / "REPORT.md").read_text(), "S2")
     assert "the control without the read at 11 h was [no read, write] at 13 h" in text
-    assert "12 h after the read, within 0.25 h of a full minimum TTL after it." in text
-    assert "A read extends the entry" in text and "which `cache_read_extends_ttl = true` predicts" in text
+    assert "it was whole 23 h after its write and 12 h after the read, its control gone 23 h after its write" in text
+    assert "The read at 11 h supports extension" in text and UNDECIDED in text
+    assert "A read extends the entry" not in text and "= true` predicts" not in text
     # A full refresh to exactly 12 h: the 23 h read finds the entry just gone, so only the 13 h contrast counts.
     r = natural_lifetime_runner(tmp_path / "ext", monkeypatch, 12, read_extends=True)
     assert r.run({"S2"}) == 0
     text = section((tmp_path / "ext" / "REPORT.md").read_text(), "S2")
-    assert "only the entry that was read lived, 2 h after the read: this bounds the extension from below" in text
-    assert "The read at 11 h supports extension" in text and "keep `cache_read_extends_ttl = false`" in text
+    assert "whole 13 h after its write and 2 h after the read, its control gone 13 h after its write" in text
+    assert "The read at 11 h supports extension" in text and UNDECIDED in text
     assert "= true` predicts" not in text and "A read extends the entry" not in text
     # The same schedule against entries that a read does not refresh.
     r = natural_lifetime_runner(tmp_path / "plain", monkeypatch, 12, read_extends=False)
@@ -622,14 +627,14 @@ def test_extension_claims_stay_within_what_the_end_points_measured(tmp_path: Pat
     report = (tmp_path / "var" / "REPORT.md").read_text()
     for sid, what in (("S2", "The read at 11 h"), ("S3", "B: The short read at 11 h")):
         text = section(report, sid)
-        assert f"{what} supports extension" in text and "keep `cache_read_extends_ttl = false`" in text
+        assert f"{what} supports extension" in text and UNDECIDED in text
         assert "cannot exclude entries that simply live different lengths" in text
         assert "= true` predicts" not in text and "keep the cache alive" not in text
     # Uniform 12 h entries that a read keeps only 3 h: the 13 h contrast bounds the extension, the 23 h trial misses.
     r = shaped_runner(tmp_path / "short", lambda key: 12, 3)
     assert r.run({"S2"}) == 0
     text = section((tmp_path / "short" / "REPORT.md").read_text(), "S2")
-    assert "only the entry that was read lived, 2 h after the read: this bounds the extension from below" in text
+    assert "whole 13 h after its write and 2 h after the read" in text and "bounds how long the entry" in text
     assert "The read at 11 h supports extension" in text and "= true` predicts" not in text
     # A read keeps the entry only 1.5 h: it lives until 12.5 h, past the minimum, and is gone by the 13 h read.
     r = shaped_runner(tmp_path / "shorter", lambda key: 12, 1.5)
@@ -640,6 +645,32 @@ def test_extension_claims_stay_within_what_the_end_points_measured(tmp_path: Pat
     )
     assert "The read at 11 h did not restart a full TTL" in text and "past the minimum TTL:" not in text
     assert "supports extension" not in text
+
+
+def test_no_end_point_promotes_a_late_hit_to_a_full_reset(tmp_path: Path, monkeypatch):
+    # Trials' entries live 24 h by themselves, controls' 12 h, and a read refreshes nothing: the 23 h hit is as far
+    # past the read as a full reset would leave it, but it decides nothing about the reset.
+    r = shaped_runner(tmp_path / "long", lambda key: 12 if "-ctl-" in key else 24, None)
+    assert r.run({"S2"}) == 0
+    text = section((tmp_path / "long" / "REPORT.md").read_text(), "S2")
+    assert "end point 23 h:" in text and "12 h after the read, its control gone 23 h after its write" in text
+    assert "The read at 11 h supports extension" in text and UNDECIDED in text
+    assert "A read extends the entry" not in text and "= true" not in text
+    # Uniform 12 h entries that a read keeps 11.9 h, and the trial's early read goes out 7.5 minutes late: the 23 h
+    # hit is only 11.875 h after the read.
+    r = shaped_runner(tmp_path / "late", lambda key: 12, 11.9)
+    request = research.Runner.request
+
+    def late_early(self, run_id, step):
+        if step["probe"] == "S2-23h" and step["action"] == "read" and step["at"] == research.EARLY_READ_H * research.H:
+            r.clock.now += 7.5 * 60
+        return request(self, run_id, step)
+
+    monkeypatch.setattr(research.Runner, "request", late_early)
+    assert r.run({"S2"}) == 0
+    text = section((tmp_path / "late" / "REPORT.md").read_text(), "S2")
+    assert "11.88 h after the read" in text and "The read at 11 h supports extension" in text and UNDECIDED in text
+    assert "A read extends the entry" not in text and "= true" not in text
 
 
 def test_a_13_1h_lifetime_with_a_control_read_later_than_the_trial_is_no_extension(tmp_path: Path, monkeypatch):

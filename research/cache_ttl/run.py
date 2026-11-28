@@ -847,10 +847,11 @@ def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tup
             "across the call boundaries of both writes and both reads."
         )
     after = _between(e, t)  # how long after the read the trial's entry was still whole
-    line = f"{at}: {seen}: only the entry that was read lived, {_range_h(*after)} h after the read"
-    if after[0] >= ttl - COMPARABLE_H:  # a hit about a full minimum after the read: the read restarted a full TTL
-        return "reset", line + f", within {COMPARABLE_H:g} h of a full minimum TTL after it."
-    return "extends", line + ": this bounds the extension from below, not a full TTL."
+    return "extends", (
+        f"{at}: {seen}: only the entry that was read lived: it was whole {_range_h(t_lo, t_hi)} h after its write and "
+        f"{_range_h(*after)} h after the read, its control gone {_range_h(c_lo, c_hi)} h after its write. This bounds "
+        "how long the entry survived the read from below; it does not show how long a read extends an entry."
+    )
 
 
 def _extension(what: str, trials: dict[int, tuple[list[dict], list[dict]]]) -> list[str]:
@@ -858,32 +859,29 @@ def _extension(what: str, trials: dict[int, tuple[list[dict], list[dict]]]) -> l
 
     Extension is supported only when, at some end point, the trial's terminal read hit its whole entry past the minimum
     TTL while its control, read at a comparable actual age, did not, and no end point contradicts it: an entry that
-    simply lives longer than the minimum would make the control hit too. Each such contrast bounds the extension from
-    below by how long after the read the entry was still whole; `cache_read_extends_ttl = true` (a read restarts the
-    full TTL) is named only when a trial hit within COMPARABLE_H of a full minimum TTL after the read. A trial miss
-    less than the minimum after the read bounds survival at that end point and rules out a full restart.
+    simply lives longer than the minimum would make the control hit too. Each such contrast gives the observed
+    survival interval (the hit's age after its write and after the read, the control's age at its miss), a lower
+    bound on survival after the read; no end point decides whether a read restarts the full TTL
+    (`cache_read_extends_ttl = true`): a hit can come from an entry that lives longer by itself or a refresh shorter
+    than the TTL. A trial miss less than the minimum after the read bounds survival at that end point and rules out a
+    full restart.
     """
     verdicts = [_verdict(what, end, *trials[end]) for end in EXTENSION_ENDS]
     kinds = {k for k, _ in verdicts}
     caveat = "one trial per end point cannot exclude entries that simply live different lengths"
-    if "reset" in kinds and not kinds & {"same", "gone"}:
-        summary = (
-            f"A read extends the entry: after the {what} it outlived a control of the same writes at a comparable age, "
-            "and was still whole about a full minimum TTL after the read, which `cache_read_extends_ttl = true` "
-            f"predicts ({caveat})."
-        )
-    elif "extends" in kinds and not kinds & {"same", "gone"}:
+    if "extends" in kinds and not kinds & {"same", "gone"}:
         summary = (
             f"The {what} supports extension: after it the entry outlived a control of the same writes at a comparable "
-            "age, but no trial shows it whole a full minimum TTL after the read, so a full restart is not established: "
-            f"keep `cache_read_extends_ttl = false` ({caveat})."
+            "age (the survival interval is in the end point's line). Whether a read restarts the full TTL is not "
+            "decided by these end points, so they give no ground to change `cache_read_extends_ttl` from its default "
+            f"`false` ({caveat})."
         )
-    elif "gone" in kinds and not kinds & {"extends", "reset"}:
+    elif "gone" in kinds and not kinds & {"extends"}:
         summary = (
             f"The {what} did not restart a full TTL: a trial entry was gone less than the minimum TTL after the read, "
             "so keep `cache_read_extends_ttl = false`."
         )
-    elif "same" in kinds and not kinds & {"extends", "reset"}:
+    elif "same" in kinds and not kinds & {"extends"}:
         summary = f"A control without the {what} lived as long: this does not show that a read extends the entry."
     else:
         summary = (

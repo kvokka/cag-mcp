@@ -411,11 +411,13 @@ read or rewritten an entry), the trial's read at 11 h read its whole entry (with
 read its whole entry at an age range entirely past the minimum TTL, and its control's terminal read missed at an
 actual age at or up to 0.25 h before the trial's hit across both age ranges (a control that missed later fits one
 natural lifetime between the two ages); and no end point contradicts it. Such a contrast "supports extension" and
-bounds it from below by how long after the read at 11 h the trial's entry was still whole (the 13 h end point shows
-2 h, not a full TTL); one trial per end point cannot exclude entries that simply live different lengths, and the
-report says so. It names `cache_read_extends_ttl = true` (the ledger's model: a read restarts the full TTL) only
-when a trial hit within 0.25 h of a full minimum TTL after the read (the 23 h end point); otherwise it says to keep
-`false`, and it makes no claim that regular questions keep the cache alive without warm-up.
+gives the observed survival interval: the trial's age at its hit after its write and after the read at 11 h, and the
+control's age at its miss. That bounds survival after the read from below (the 13 h end point shows 2 h, not a full
+TTL); one trial per end point cannot exclude entries that simply live different lengths, and the report says so. No
+end point decides `cache_read_extends_ttl = true` (the ledger's model: a read restarts the full TTL): a hit at the
+23 h end point fits an entry that lives longer by itself or a refresh shorter than the TTL as well, so the report
+says only that the end points give no ground to change the setting from its default `false`, and it makes no claim
+that regular questions keep the cache alive without warm-up.
 A control that lived as long, within 0.25 h, gives "does not show"; a trial whose terminal read missed less than
 one minimum TTL after the read at 11 h (measured between the two reads' call boundaries, since in S3 the short and
 the long entry are written one after the other) gives "did not restart a full TTL" with the time after the read the

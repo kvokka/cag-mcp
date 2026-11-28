@@ -325,7 +325,9 @@ Every time point uses its own prefix, made unique by a salt at its very start. E
 boundaries with explicit breakpoints: S3 writes the short prefix, then the long one with breakpoints at both ends;
 S4 writes the long prefix in one piece and never the short one on its own; each canary read carries one breakpoint
 at the end of its own prefix. S3 and S4 each have two arms: A asks the short and the long prefix at the same time T,
-B asks the short prefix at 11 h and the long one at 13 h or 23 h. The extension questions (S2 and the B arms) run
+B asks the short prefix at 11 h and the long one at 13 h or 23 h. Arm A counts the canary as agreeing only when
+the short read hit and the long read read most of its input from the cache (its whole prefix, not only the short
+start), or neither did; each line shows both cached and input token counts. The extension questions (S2 and the B arms) run
 one trial per end point (13 h, 23 h), each on its own salt: the write(s), the read at 11 h, one terminal read. Each
 trial has a control on its own salt with the same writes and the terminal read alone, so no other request touches
 either entry before its terminal read.
@@ -356,13 +358,16 @@ as an error: it is no cache observation. `--scenarios S1,S7` runs a subset; `--m
 The report has a table per scenario (breakpoints, planned and actual time, hours after the write, result, input,
 cached, written and output tokens, estimated cost with its price tier) and states what was measured and what it
 implies for warm-up, derived from the records. A conclusion needs its controls: that a read extends an entry (S2,
-and the B arms of S3 and S4) is stated only when, at an end point, the trial's read at 11 h hit (without writing
-the entry again), its terminal read past the minimum TTL read most of its input from the cache (the whole long
-prefix, not only the short start before an earlier breakpoint), and its control's terminal read, at an actual age
-within 0.25 h of the trial's, did not; and no end point contradicts it. A control that lived as long gives "does
-not show"; a trial whose terminal read missed less than one minimum TTL after the read at 11 h gives "did not keep
-the entry"; anything else (a missing or failed control, ages further apart, a miss a full TTL after the read) is
-reported as observed and the extension as inconclusive, since an entry that simply lives longer than the minimum
+and the B arms of S3 and S4) is stated only when, at an end point, both arms have a recorded, billed original write
+of the tested prefix, no request of either arm was sent again after an interrupted attempt (a lost request may have
+read or rewritten an entry), the trial's read at 11 h hit (without writing the entry again), its terminal read past
+the minimum TTL read most of its input from the cache (the whole long prefix, not only the short start before an
+earlier breakpoint), and its control's terminal read missed at an actual age at or up to 0.25 h before the trial's
+hit (a control that missed later fits one natural lifetime between the two ages); and no end point contradicts it.
+A control that lived as long, within 0.25 h, gives "does not show"; a trial whose terminal read missed less than
+one minimum TTL after the read at 11 h gives "did not keep the entry"; anything else (a missing write, a replayed
+request, a missing or failed control, ages too far apart, a miss a full TTL after the read) is reported as observed
+and the extension as inconclusive, since an entry that simply lives longer than the minimum
 gives the same hits. S5 pairs each prewarm read with the S1 read of the same planned delay and
 shows both actual delays; S6 says when a tail request neither read nor wrote the cache; S7 reports how many copies
 succeeded and how many of those billed a write, including none, claims that the provider serialized the cold start
@@ -399,7 +404,10 @@ The corpus is never modified in place. Every system works on a temporary copy th
 files: no symlinks, no `.git` directory or worktree pointer file, no `.claude/` directory at any depth and no
 `.cag-mcp.toml`, even under a mask such as `**/*`. The harness writes its own `.cag-mcp.toml` into the copy cag-mcp
 answers from and excludes it from the corpus, so it never becomes measured input. The Claude callers get a second
-clean copy of the same selected files, so they never see that generated file either. Edits and padding are refused for any path that is not a selected regular file of that copy.
+clean copy of the same selected files, so they never see that generated file either. Every system's citations are
+resolved against the selected files with the same path rules: the naive baseline's excerpts carry their paths in the
+escaped prompt form of cag-mcp (`&amp;`, `&quot;`), which is read back as such, while the grep agent's relative
+paths are taken literally. Edits and padding are refused for any path that is not a selected regular file of that copy.
 
 Both Claude callers (the grep agent and the judge) run read-only:
 `claude -p --model <id> --output-format json --json-schema <schema> --restricted --safe-mode --tools Read,Grep,Glob
@@ -417,7 +425,7 @@ and a string `reasoning`). A failed run, an error envelope or a missing or malfo
 as an error, never as an answer or a verdict.
 
 Per system and question the harness records whether an expected file was cited, whether the cited lines overlap the
-expected ones, the time to answer, tokens by kind and the cost, priced per request (including the long-prompt rate
+expected ones, the time to answer (the summary gives the median over the successful rows), tokens by kind and the cost, priced per request (including the long-prompt rate
 above 272,000 input tokens). The naive baseline's cost includes its embeddings, priced at the rate of the
 `text-embedding-3-small` model page; the index is embedded once, within its first question, and kept only when every batch succeeded (after a failed batch the next question builds it again). A failed row counts as
 wrong and is left out of time, tokens and cost, so a broken system never looks fast or cheap. The grep agent's cost

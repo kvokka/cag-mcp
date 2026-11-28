@@ -154,3 +154,9 @@ def test_status_reports_ledger(engine, project):
     write(project, {".cag-mcp.toml": 'model = "mystery-model"\n' + PROJECT_TOML})
     engine.ask("How do I install?")  # a snapshot of a model without built-in prices
     assert "tokens only" in engine.status()
+
+
+def test_a_first_read_of_an_entry_written_elsewhere_counts_as_alive(tmp_path: Path):
+    snap = store.build(tmp_path / "c", {"a.md": "a\n"}, "m", "30m", now=0.0)
+    lg = snap.record(Usage(input=2000, cached=2000), False, "30m", 8000, now=60.0)
+    assert lg.last_write == 60.0 and lg.alive(61.0, False)

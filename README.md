@@ -336,11 +336,11 @@ the fake client and are not provider data.
 `benchmarks/run.py` compares, on a corpus directory and a questions file:
 
 1. cag-mcp on `gpt-6-luna` and on `gpt-6.1-terra`;
-2. a deliberately **naive** vector baseline (fixed-size chunks, OpenAI embeddings, brute-force cosine, top-k chunks
-   to the same answering model), labelled naive in every table and living only under `benchmarks/`;
-3. the answering model with the full corpus and caching disabled;
-4. a grep agent: `claude -p` with read-only tools (`Read,Grep,Glob`) in the corpus directory, on Haiku 5.5 and
-   Sonnet 5.5.
+2. a deliberately **naive** vector baseline (fixed-size chunks, OpenAI `text-embedding-3-small` embeddings,
+   brute-force cosine, top-k chunks to the same answering model), labelled naive in every table and living only
+   under `benchmarks/`;
+3. the answering model with the full corpus and caching disabled (no cache breakpoint in the request);
+4. a grep agent: `claude -p` in the corpus copy, on Haiku 5.5 and Sonnet 5.5.
 
 ```sh
 uv run --group charts benchmarks/run.py --corpus ~/proj/work/loop-manager \
@@ -350,22 +350,44 @@ uv run benchmarks/run.py --corpus tests/fixtures/bench/corpus \
 ```
 
 The questions file is JSONL: `id`, `type` (`direct`, `paraphrased`, `multi`, `unanswered`), `question`, and
-`expected` as a list of `{path, anchor}` where the anchor is verbatim text of the file. The fixtures in
-`tests/fixtures/bench/` show the format of both files. The corpus is never modified in place: every system works
-on a temporary copy.
+`expected` as a list of `{path, anchor}` where the anchor is verbatim text of the file. The edits file is JSONL:
+`id`, `path`, `old`, `new`, `question` and `anchor` (verbatim text of the new fact). The fixtures in
+`tests/fixtures/bench/` show both formats.
 
-Per system and question it records whether an expected file was cited, whether the cited lines overlap the expected
-ones, the time to answer, tokens by kind and the cost. Every mismatch goes to a judge (`claude -p` on Opus 5.5) that
-reads the cited lines and decides whether the answer is right; every correction of the golden set is logged with
-its reasoning in `adjudication.jsonl`, and every metric is reported twice, against the original and the adjudicated
-golden set. The overlay degradation run applies the scripted edits plus line rewrites amounting to 0 / 5 / 10 / 25 /
-50% of the corpus volume on a temporary copy, with both overlay limits off, asks about the changed facts and
-reports accuracy and citation verification per level.
+The corpus is never modified in place. Every system works on a temporary copy that holds only the selected regular
+files: no symlinks, no `.git`, no `.claude/` settings or hooks. Edits and padding are refused for any path that is
+not a selected regular file of that copy.
+
+Both Claude callers (the grep agent and the judge) run read-only:
+`claude -p --model <id> --output-format json --json-schema <schema> --tools Read,Grep,Glob --permission-mode dontAsk
+--strict-mcp-config --disallowedTools 'mcp__*' --no-session-persistence`, with the prompt on stdin and the copy as
+the working directory. `--tools` leaves only those three built-in tools, `dontAsk` denies every call that would ask
+for permission (such as a read outside the working directory), and no MCP server or tool is available. The reply is
+read from the `structured_output` field of the JSON envelope. A failed run, an error envelope or a missing or
+malformed structured output is recorded as an error, never as an answer or a verdict.
+
+Per system and question the harness records whether an expected file was cited, whether the cited lines overlap the
+expected ones, the time to answer, tokens by kind and the cost, priced per request (including the long-prompt rate
+above 272,000 input tokens). The naive baseline's cost includes its embeddings, priced at the rate of the
+`text-embedding-3-small` model page; the index is embedded once, within its first question. A failed row counts as
+wrong and is left out of time, tokens and cost, so a broken system never looks fast or cheap. The grep agent's cost
+is the one `claude -p` reports. The benchmark has no spend guard of its own.
+
+Every mismatch goes to a judge (`claude -p` on Opus 5.5) that reads the cited lines and decides whether the answer
+is right. An accepted answer updates one shared adjudicated golden set: its verified citations become expected
+sources, and a question the golden set called unanswered becomes answerable. Every correction is logged with its
+reasoning in `adjudication.jsonl`; every row of every system is then scored again, so each metric is reported
+twice, against the original and the adjudicated golden set.
+
+The overlay degradation run uses cag-mcp on `gpt-6-luna` with both overlay limits off. It applies the scripted
+edits plus whole-line rewrites until 0 / 5 / 10 / 25 / 50% of the selected bytes changed (the report shows the
+measured share), asks about the changed facts and reports accuracy and citation verification per level. There is no
+warm-up call: the snapshot and cache written by the measured questions (or by level 0's own questions) are the base,
+and every later level answers from that snapshot with the edits in the overlay.
 
 Results go to `benchmarks/results/<UTC date>/`: `results.jsonl`, `adjudication.jsonl`, `overlay.jsonl`, a generated
 `REPORT.md` (header: date and time in UTC, the commits of cag-mcp and of the corpus, model ids, versions of
 `openai`, `mcp`, Python, uv and Claude Code) and `accuracy.png` when matplotlib is installed (`--group charts`).
-Embedding tokens are recorded but not priced.
 
 ## Benchmarks
 

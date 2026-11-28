@@ -131,6 +131,8 @@ class Snapshot:
                 lg.last_write, lg.ttl = now, ttl
             if usage.cached:
                 lg.last_read = now
+                if lg.last_write is None:  # an entry written elsewhere (another state_dir): it was alive now
+                    lg.last_write = now
             if predicted_alive and not usage.cached:
                 lg.mismatch_alive_not_read += 1
             if not predicted_alive and usage.cached:

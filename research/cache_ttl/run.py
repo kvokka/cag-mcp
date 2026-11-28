@@ -6,11 +6,13 @@
 
 Every time point gets its own prefix, made unique by a salt at its very start, because a read may itself change
 the lifetime. Every request sets its cache boundaries with explicit breakpoints. The schedule is persisted in the
-run directory; on restart the finished steps and the spend are taken from records.jsonl, so a step whose record
-was written is never sent again. Each record carries its planned and actual UTC time and the hours since the
-actual write of the entry it reads. REPORT.md is regenerated from the records. `--max-usd` stops before the
-worst-case estimate of the next request (input, tail, output cap, parallel copies, price tier) would exceed it,
-in --smoke too; a model without known prices is refused.
+run directory; on restart the finished steps and the spend are taken from records.jsonl, so a step whose records
+(all its parallel copies) were written is never sent again. A `pending` line goes to the journal before a step's
+requests; copies whose records a crash lost count at the guard's worst-case estimate, and a last line cut off by a
+crash is moved to records.torn before anything is appended. Each record carries its planned and actual UTC time
+and the hours since the actual write of the entry it reads. REPORT.md is regenerated from the records.
+`--max-usd` stops before the worst-case estimate of the next request (input, tail, output cap, parallel copies,
+price tier) would exceed it, in --smoke too; a model without known prices is refused.
 """
 
 from __future__ import annotations
@@ -168,16 +170,70 @@ def prefix_key(step: dict[str, Any]) -> str:
     return "+".join(salt for salt, _ in step["prefix"])
 
 
-def load_records(run_dir: Path) -> list[dict[str, Any]]:
-    """Every complete record; a line cut off by a crash is left out."""
+def load_journal(run_dir: Path) -> list[dict[str, Any]]:
+    """Every complete line of records.jsonl: `pending` entries (written before a step's requests go out) and
+    records. A line cut off by a crash is left out."""
     path = run_dir / "records.jsonl"
     out = []
     for line in path.read_text().splitlines() if path.is_file() else []:
         try:
-            out.append(json.loads(line))
+            entry = json.loads(line)
         except ValueError:
             continue
+        if isinstance(entry, dict):
+            out.append(entry)
     return out
+
+
+def repair_journal(run_dir: Path) -> None:
+    """Cut a last line that a crash left without its newline, so the next append starts on a line of its own."""
+    path = run_dir / "records.jsonl"
+    if not path.is_file():
+        return
+    data = path.read_bytes()
+    if not data or data.endswith(b"\n"):
+        return
+    keep = data[: data.rfind(b"\n") + 1]
+    with (run_dir / "records.torn").open("ab") as torn:  # kept for inspection only
+        torn.write(data[len(keep) :] + b"\n")
+    with path.open("r+b") as f:
+        f.truncate(len(keep))
+
+
+@dataclass
+class Journal:
+    """The journal reconciled: finished steps, their records, and the spend including requests whose records were
+    lost (counted at the guard's worst-case estimate per missing copy)."""
+
+    done: set[str]
+    records: list[dict[str, Any]]  # the records of each finished step's complete attempt
+    spent: float
+
+
+def reconcile(entries: list[dict[str, Any]]) -> Journal:
+    attempts: dict[str, dict[str, Any]] = {}
+    for e in entries:
+        a = attempts.setdefault(e.get("attempt") or e["step"], {"pending": None, "records": {}})
+        if e.get("pending"):
+            a["pending"] = e
+        else:
+            a["records"][e.get("replica", 0)] = e
+    done, records, spent = set(), [], 0.0
+    for a in attempts.values():
+        recs = list(a["records"].values())
+        spent += sum(r.get("cost_usd") or 0.0 for r in recs)
+        n = (a["pending"] or {}).get("n") or (recs[0].get("replicas", 1) if recs else 1)
+        if a["pending"] and len(recs) < n:  # sent, but not every copy's record reached the disk
+            spent += (n - len(recs)) * a["pending"]["estimate_usd"] / n
+        if recs and len(recs) == n and recs[0]["step"] not in done:
+            done.add(recs[0]["step"])
+            records += sorted(recs, key=lambda r: r.get("replica", 0))
+    return Journal(done, records, spent)
+
+
+def load_records(run_dir: Path) -> list[dict[str, Any]]:
+    """The records of every finished step."""
+    return reconcile(load_journal(run_dir)).records
 
 
 class GuardStop(Exception):
@@ -196,6 +252,8 @@ class Runner:
     dry_run: bool = False
 
     def __post_init__(self) -> None:
+        if not (math.isfinite(self.max_usd) and self.max_usd >= 0):
+            raise ValueError(f"--max-usd must be a finite amount of 0 or more, not {self.max_usd}")
         prices = provider.prices_for(self.model)
         if prices is None:
             raise ValueError(f"no known prices for model `{self.model}`: the --max-usd guard cannot estimate spend")
@@ -215,11 +273,10 @@ class Runner:
                 raise ValueError(f"{self.run_dir} is a run of `{state['model']}`, not `{self.model}`")
             if bool(state.get("dry_run")) != self.dry_run:
                 raise ValueError(f"{self.run_dir} is {mode[bool(state.get('dry_run'))]}; resume it the same way")
-            records = load_records(self.run_dir)
-            recorded = {r["step"] for r in records}
-            state["done"] = [s["id"] for s in state["steps"] if s["id"] in recorded]
-            state["spent_usd"] = sum(r.get("cost_usd") or 0.0 for r in records)
-            self.spent = state["spent_usd"]
+            repair_journal(self.run_dir)
+            journal = reconcile(load_journal(self.run_dir))
+            state["done"] = [s["id"] for s in state["steps"] if s["id"] in journal.done]
+            state["spent_usd"] = self.spent = journal.spent
             self.save(state)
             return state
         state = {
@@ -256,13 +313,15 @@ class Runner:
         )
         return n * provider.cost_usd(usage, self.prices, ttl)
 
-    def guard(self, req: dict[str, Any], n: int, label: str) -> None:
+    def guard(self, req: dict[str, Any], n: int, label: str) -> float:
+        """The worst-case estimate of the next request; GuardStop when it would take the spend over the limit."""
         est = self.estimate(req, n)
         if self.spent + est > self.max_usd:
             raise GuardStop(
                 f"--max-usd guard: spent ${self.spent:.6f}, next {label} could cost ${est:.6f}, "
                 f"limit ${self.max_usd:.6f}"
             )
+        return est
 
     def request(self, run_id: str, step: dict[str, Any]) -> dict[str, Any]:
         segments, breaks = step["prefix"], step.get("breaks") or [len(step["prefix"])]
@@ -302,6 +361,8 @@ class Runner:
         state = self.load_or_create(scenarios)
         state["stopped"] = None
         records = load_records(self.run_dir)
+        journal = self.run_dir / "records.jsonl"
+        sent_before = {e["step"] for e in load_journal(self.run_dir) if e.get("pending")}
         for step in state["steps"]:
             if step["id"] in state["done"]:
                 continue
@@ -310,13 +371,23 @@ class Runner:
                 self.sleep(planned - self.clock())
             req = self.request(state["run_id"], step)
             try:
-                self.guard(req, step["n"], f"step {step['id']}")
+                estimate = self.guard(req, step["n"], f"step {step['id']}")
             except GuardStop as e:
                 state["stopped"] = str(e)
                 self.save(state)
                 print(state["stopped"], file=sys.stderr)
                 write_report(self.run_dir, state)
                 return 2
+            attempt = uuid.uuid4().hex[:12]
+            pending = {
+                "pending": True,
+                "step": step["id"],
+                "attempt": attempt,
+                "n": step["n"],
+                "estimate_usd": estimate,
+            }
+            with journal.open("a") as f:  # before the requests: a crash after them still counts their spend
+                f.write(json.dumps(pending) + "\n")
             actual = self.clock()
             if step["action"] == "parallel":
                 results: list[dict[str, Any]] = [{}] * step["n"]
@@ -347,12 +418,16 @@ class Runner:
                     "actual_ts": actual,
                     "hours_after_start": round((actual - state["start"]) / H, 4),
                     "hours_after_write": round((actual - write_ts) / H, 4),
+                    "attempt": attempt,
                     "replica": i,
+                    "replicas": step["n"],
+                    # an interrupted earlier attempt may have written this entry already: not a cold start
+                    "retry": step["id"] in sent_before,
                 }
                 | result
                 for i, result in enumerate(results)
             ]
-            with (self.run_dir / "records.jsonl").open("a") as f:
+            with journal.open("a") as f:
                 f.write("".join(json.dumps(r) + "\n" for r in new))
             records += new
             self.checkpoint(state, step)
@@ -415,7 +490,45 @@ def _lifetime(reads: list[dict[str, Any]], ttl: str, label: str) -> list[str]:
     return out
 
 
-def _arms(records: list[dict[str, Any]], sid: str) -> list[str]:
+def _controls(records: list[dict[str, Any]], tokens: int, ttl: str = "12h") -> list[dict[str, Any]]:
+    """S1 reads of the same size past the minimum TTL, without a read in between: the control for extension."""
+    return [
+        r
+        for r in _rows(records, scenario="S1", action="read", prefix_tokens=tokens)
+        if r["hours_after_write"] >= _ttl_hours(ttl)
+    ]
+
+
+def _extension(what: str, earlier: list[dict], late: list[dict], controls: list[dict]) -> str | None:
+    """Whether an earlier read kept an entry past the minimum TTL, attributed only with the earlier hit observed
+    and S1 controls of the same size that missed past the minimum."""
+    if not late:
+        return None
+    if not any(r["usage"]["cached"] for r in earlier):
+        return (
+            f"The earlier {what} did not hit (or did not run): this run cannot tell whether a read extends the entry."
+        )
+    if not any(r["usage"]["cached"] for r in late):
+        return f"The {what} did not keep the entry past the minimum TTL: keep `cache_read_extends_ttl = false`."
+    if not controls:
+        return (
+            "The entry was read past the minimum TTL, but no S1 control of the same size was observed past it: "
+            "insufficient data to attribute this to the earlier read."
+        )
+    if any(r["usage"]["cached"] for r in controls):
+        return (
+            f"The entry was read past the minimum TTL, but S1 also hit past it without a read in between "
+            f"({_hours([r for r in controls if r['usage']['cached']])}): this does not show that the {what} "
+            "extended the entry."
+        )
+    return (
+        f"The entry was read past the minimum TTL after the {what}, while every S1 control without a read in between "
+        f"missed past it ({_hours(controls)}): a read extends the entry, so `cache_read_extends_ttl = true` predicts "
+        "it and regular questions keep the cache alive without warm-up."
+    )
+
+
+def _arms(records: list[dict[str, Any]], sid: str, all_records: list[dict[str, Any]]) -> list[str]:
     out = []
     agree = []
     probes = {r["probe"]: r["hours_after_write"] for r in records if r["probe"].startswith(f"{sid}A-")}
@@ -445,13 +558,9 @@ def _arms(records: list[dict[str, Any]], sid: str) -> list[str]:
     for r in long:
         out.append(f"B: long read at {r['hours_after_write']:g} h: {_hit(r)}.")
     late = [r for r in long if r["hours_after_write"] >= _ttl_hours(r["ttl"])]
-    if late:
-        out.append(
-            "B: the long entry was read past its minimum TTL after a short read; compare with the S1 reads without "
-            "a read in between before concluding that a short request keeps a long entry alive."
-            if any(r["usage"]["cached"] for r in late)
-            else "B: a short read did not keep the long entry alive past its minimum TTL."
-        )
+    tokens = long[0]["prefix_tokens"] if long else SHORT + LONG_EXTRA
+    if line := _extension("short read at 11 h", short, late, _controls(all_records, tokens)):
+        out.append("B: " + line)
     return out
 
 
@@ -471,27 +580,12 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
         reads = [r for r in ok if r["action"] == "read"]
         out += [f"read at {r['hours_after_write']:g} h after the write: {_hit(r)}." for r in reads]
         late = [r for r in reads if r["hours_after_write"] >= _ttl_hours("12h")]
-        control = [
-            r
-            for r in _rows(records, scenario="S1", action="read", prefix_tokens=55_000)
-            if r["hours_after_write"] >= _ttl_hours("12h")
-        ]
-        if late and any(r["usage"]["cached"] for r in late):
-            if any(r["usage"]["cached"] for r in control):
-                out.append(
-                    "The entry was read past 12 h, but S1 also hit past 12 h without a read in between: this does "
-                    "not show that a read extends a 12h entry."
-                )
-            else:
-                out.append(
-                    "The entry was read past 12 h after a read at 11 h, while S1 without a read missed past 12 h: "
-                    "a read extends a 12h entry, so `cache_read_extends_ttl = true` predicts it and regular "
-                    "questions keep the cache alive without warm-up."
-                )
-        elif late:
-            out.append("The read at 11 h did not keep the entry past 12 h: keep `cache_read_extends_ttl = false`.")
+        earlier = [r for r in reads if r["hours_after_write"] < _ttl_hours("12h")]
+        tokens = reads[0]["prefix_tokens"] if reads else 55_000
+        if line := _extension("read at 11 h", earlier, late, _controls(records, tokens)):
+            out.append(line)
     elif scenario in ("S3", "S4"):
-        out += _arms(rows, scenario)
+        out += _arms(rows, scenario, records)
     elif scenario == "S5":
         for r in ok:
             if r["action"] == "prewarm":
@@ -501,18 +595,30 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
                 )
             elif r["action"] == "read":
                 out.append(f"{r['probe']} read at {r['hours_after_write']:g} h after the prewarm or write: {_hit(r)}.")
-        prewarm_reads = [r for r in ok if r["action"] == "read" and r["probe"].startswith("S5-prewarm")]
+        # Pairs by planned delay (the probe name's suffix), so live timing jitter keeps them; actual delays shown.
         control = {
-            r["hours_after_write"]: bool(r["usage"]["cached"])
-            for r in _rows(records, scenario="S1", action="read", prefix_tokens=55_000)
+            r["probe"].rsplit("-", 1)[1]: r
+            for r in _rows(records, scenario="S1", action="read")
+            if r["probe"].startswith(f"S1-{55_000 // 1000}k-")
         }
-        compared = [r for r in prewarm_reads if r["hours_after_write"] in control]
-        if compared:
-            same = all(bool(r["usage"]["cached"]) == control[r["hours_after_write"]] for r in compared)
+        pairs = [
+            (r, control[r["probe"].rsplit("-", 1)[1]])
+            for r in ok
+            if r["action"] == "read" and r["probe"].startswith("S5-prewarm") and r["probe"].rsplit("-", 1)[1] in control
+        ]
+        for pw, c in pairs:
             out.append(
-                f"Prewarmed entries {'matched' if same else 'did not match'} normal writes (S1, 55k) at the same "
+                f"planned {pw['probe'].rsplit('-', 1)[1]}: prewarmed entry read at {pw['hours_after_write']:g} h "
+                f"[{_hit(pw)}], normal write (S1, 55k) read at {c['hours_after_write']:g} h [{_hit(c)}]."
+            )
+        if pairs:
+            same = all(bool(pw["usage"]["cached"]) == bool(c["usage"]["cached"]) for pw, c in pairs)
+            out.append(
+                f"Prewarmed entries {'matched' if same else 'did not match'} normal writes at {len(pairs)} planned "
                 "delays."
             )
+        else:
+            out.append("No S1 control at a planned delay of a prewarm read: insufficient data to compare prewarm.")
     elif scenario == "S6":
         for r in ok:
             if r["action"] == "tail":
@@ -530,13 +636,24 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
                 )
     elif scenario == "S7":
         parallel = [r for r in ok if r["action"] == "parallel"]
+        sent = [r for r in rows if r["action"] == "parallel"]
         writes = sum(1 for r in parallel if r["usage"]["written"])
-        out.append(f"{writes} of {len(parallel)} parallel cold requests billed a write.")
-        out.append(
-            "More than one write was billed: the server's cold-write lock is what prevents that cost."
-            if writes > 1
-            else "One write was billed: the provider itself serialized the cold start."
-        )
+        if any(r.get("retry") for r in sent):
+            out.append(
+                "The parallel step was sent again after an interrupted attempt that may have written the entry: "
+                "the counts below need not describe a cold start."
+            )
+        if not parallel:
+            out.append(f"None of the {len(sent)} parallel cold requests succeeded: nothing was measured.")
+        else:
+            out.append(f"{writes} of {len(parallel)} successful parallel cold requests billed a write.")
+            out.append(
+                "More than one write was billed: the server's cold-write lock is what prevents that cost."
+                if writes > 1
+                else "One write was billed: the provider itself serialized the cold start."
+                if writes == 1
+                else "No successful parallel request billed a write."
+            )
     elif scenario == "S8":
         reads = [r for r in ok if r["action"] == "read" and r["ttl"] == "30m"]
         if reads:
@@ -555,7 +672,8 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
 
 
 def write_report(run_dir: Path, state: dict[str, Any]) -> Path:
-    records = load_records(run_dir)
+    journal = reconcile(load_journal(run_dir))
+    records = journal.records
     dry = bool(state.get("dry_run"))
     title = "Cache research report" + (" (DRY RUN against the fake client: not provider data)" if dry else "")
     text = reporting.header(
@@ -565,7 +683,7 @@ def write_report(run_dir: Path, state: dict[str, Any]) -> Path:
             "Mode": "dry run (fake client, virtual clock)" if dry else "live",
             "Model": state["model"],
             "Run id": state["run_id"],
-            "Spent (estimate)": f"${sum(r.get('cost_usd') or 0.0 for r in records):.6f}",
+            "Spent (estimate)": f"${journal.spent:.6f}",
         },
     )
     if state.get("stopped"):

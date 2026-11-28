@@ -317,13 +317,19 @@ S4 writes the long prefix in one piece and never the short one on its own; each 
 at the end of its own prefix. S3 and S4 each have two arms: A asks the short and the long prefix at the same time T,
 B asks the short prefix at 11 h and the long one at 13 h and 23 h.
 
-The schedule is persisted in `schedule.json`. On restart the finished steps and the spend are taken from
-`records.jsonl`, so a step whose record was written is never sent again, and a run directory refuses to resume
-with another `--model` or with live and dry mode swapped. Late steps run as soon as the process is back; every
+The schedule is persisted in `schedule.json`. Before a step's requests go out, a `pending` line with the guard's
+worst-case estimate is appended to `records.jsonl`; after them, one record per copy (S7 sends five). On restart the
+journal is reconciled: a last line that a crash cut off is moved to `records.torn` before anything is appended; a
+step is done only when the records of all its copies are there, so a step whose records were written is never sent
+again, while a step with copies missing is sent again (its earlier records stay in the journal and the spend, and
+the report uses the complete attempt). The spend is the cost of every record plus, for each copy whose record was
+lost, its share of the worst-case estimate. A run directory refuses to resume with another `--model` or with live
+and dry mode swapped. Late steps run as soon as the process is back; every
 record carries the planned and the actual UTC time and the hours since the actual write of the cache entry it
 reads (a read that missed and wrote the entry again counts as a write).
 
-`--max-usd` (default 10) stops the run, and `--smoke`, before the next request could take the estimated spend over
+`--max-usd` (default 10; it must be a finite amount of 0 or more) stops the run, and `--smoke`, before the next
+request could take the estimated spend over
 the limit. The estimate is a worst case: the whole request (prefix, overlay, question) estimated at 3 bytes per
 token (a cautious choice of the harness, not a provider fact) and billed as a cache write at its TTL, the full
 output cap (`max_output_tokens = 16` on every research request), every parallel copy, and the long-prompt tier
@@ -332,7 +338,12 @@ runs a subset; `--model` picks the model.
 
 The report has a table per scenario (breakpoints, planned and actual time, hours after the write, result, input,
 cached, written and output tokens, estimated cost with its price tier) and states what was measured and what it
-implies for warm-up, derived from the records; S8 lists the usage of the request above 272,000 input tokens and the
+implies for warm-up, derived from the records. A conclusion needs its controls: that a read extends an entry (S2,
+and the B arms of S3 and S4) is stated only when the earlier read hit and S1 reads of the same size, without a read
+in between, were observed past the minimum TTL and all missed; otherwise the report says the data is insufficient
+or that the result does not show it. S5 pairs each prewarm read with the S1 read of the same planned delay and
+shows both actual delays; S7 reports how many copies succeeded and how many of those billed a write, including
+none, and says when its parallel step was sent again after an interrupted attempt (then it need not be a cold start). S8 lists the usage of the request above 272,000 input tokens and the
 documented tier it was estimated at. The header gives the run's date and time in UTC, the mode, and the versions
 of cag-mcp, `openai`, `mcp`, Python, uv and Claude Code. A dry-run report is marked as such; its numbers come from
 the fake client and are not provider data.
@@ -361,16 +372,23 @@ The questions file is JSONL: `id`, `type` (`direct`, `paraphrased`, `multi`, `un
 `tests/fixtures/bench/` show both formats.
 
 The corpus is never modified in place. Every system works on a temporary copy that holds only the selected regular
-files: no symlinks, no `.git`, no `.claude/` settings or hooks. Edits and padding are refused for any path that is
-not a selected regular file of that copy.
+files: no symlinks, no `.git`, no `.claude/` directory at any depth and no `.cag-mcp.toml`, even under a mask such
+as `**/*`. The harness writes its own `.cag-mcp.toml` into the copy and excludes it from the corpus, so it never
+becomes measured input. Edits and padding are refused for any path that is not a selected regular file of that copy.
 
 Both Claude callers (the grep agent and the judge) run read-only:
-`claude -p --model <id> --output-format json --json-schema <schema> --tools Read,Grep,Glob --permission-mode dontAsk
---strict-mcp-config --disallowedTools 'mcp__*' --no-session-persistence`, with the prompt on stdin and the copy as
-the working directory. `--tools` leaves only those three built-in tools, `dontAsk` denies every call that would ask
-for permission (such as a read outside the working directory), and no MCP server or tool is available. The reply is
-read from the `structured_output` field of the JSON envelope. A failed run, an error envelope or a missing or
-malformed structured output is recorded as an error, never as an answer or a verdict.
+`claude -p --model <id> --output-format json --json-schema <schema> --restricted --safe-mode --tools Read,Grep,Glob
+--permission-mode dontAsk --strict-mcp-config --disallowedTools 'mcp__*' --no-session-persistence`, with the prompt
+on stdin and the copy as the working directory. `--restricted` (Claude Code v2.1.248 or later) confines the built-in
+file tools to the working directory and loads only managed settings, so no user, project or local settings (and no
+pre-approved permission rules from them) apply. `--safe-mode` disables hooks, CLAUDE.md, skills, plugins, MCP
+servers, custom commands and agents, while authentication works as usual. `--tools` leaves only those three
+built-in tools, `dontAsk` denies every call that would ask for permission, and no MCP server or tool is available.
+Managed (organization) policy still applies, as Claude Code documents for both modes. The reply is read from the
+`structured_output` field of the JSON envelope and checked against its schema (the answer needs a string `answer`,
+a boolean `answered` and citations that are objects with string `path` and `quote`; the verdict a boolean `correct`
+and a string `reasoning`). A failed run, an error envelope or a missing or malformed structured output is recorded
+as an error, never as an answer or a verdict.
 
 Per system and question the harness records whether an expected file was cited, whether the cited lines overlap the
 expected ones, the time to answer, tokens by kind and the cost, priced per request (including the long-prompt rate
@@ -381,7 +399,8 @@ is the one `claude -p` reports. The benchmark has no spend guard of its own.
 
 Every mismatch goes to a judge (`claude -p` on Opus 5.5) that reads the cited lines and decides whether the answer
 is right. An accepted answer updates one shared adjudicated golden set: its verified citations become expected
-sources, and a question the golden set called unanswered becomes answerable. Every correction is logged with its
+sources, a question the golden set called unanswered becomes answerable, and an accepted abstention turns a question
+the golden set called answerable into an unanswered one. Every correction is logged with its
 reasoning in `adjudication.jsonl`; every row of every system is then scored again, so each metric is reported
 twice, against the original and the adjudicated golden set.
 
@@ -389,7 +408,11 @@ The overlay degradation run uses cag-mcp on `gpt-6-luna` with both overlay limit
 edits plus whole-line rewrites until 0 / 5 / 10 / 25 / 50% of the selected bytes changed (the report shows the
 measured share), asks about the changed facts and reports accuracy and citation verification per level. There is no
 warm-up call: the snapshot and cache written by the measured questions (or by level 0's own questions) are the base,
-and every later level answers from that snapshot with the edits in the overlay.
+and every later level should answer from that snapshot with the edits in the overlay. The harness checks it: level 0
+must succeed on one snapshot that wrote or read the provider cache, and a later row counts as measured only when it
+answered from that snapshot, sent an overlay and read the cache. The report gives the count per level and says
+plainly when the run could not measure cached overlays, for example when level 0 failed or the corpus is below the
+provider's cache minimum.
 
 Results go to `benchmarks/results/<UTC date>/`: `results.jsonl`, `adjudication.jsonl`, `overlay.jsonl`, a generated
 `REPORT.md` (header: date and time in UTC, the commits of cag-mcp and of the corpus, model ids, versions of

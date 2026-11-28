@@ -26,7 +26,8 @@ def runner(run_dir: Path, max_usd: float = 10.0, clock=None, **kw):
 
 
 def records(run_dir: Path) -> list[dict]:
-    return [json.loads(line) for line in (run_dir / "records.jsonl").read_text().splitlines()]
+    """Every record line of the journal, without the `pending` entries."""
+    return [e for e in research.load_journal(run_dir) if not e.get("pending")]
 
 
 def test_plan_covers_every_scenario_with_unique_salted_probes():
@@ -234,3 +235,110 @@ def test_unknown_prices_are_rejected_and_smoke_is_guarded(tmp_path: Path, capsys
     assert research.main(["--dry-run", "--smoke", "--run-dir", str(tmp_path / "s"), "--max-usd", "0.0001"]) == 2
     result = json.loads((tmp_path / "s" / "smoke.json").read_text())
     assert result["stopped"].startswith("--max-usd guard") and result["spent_usd"] <= 0.0001
+
+
+def test_a_torn_last_line_is_repaired_and_its_spend_counted_before_the_step_runs_again(tmp_path: Path):
+    run_dir = tmp_path / "run"
+    r, fake = runner(run_dir)
+    assert r.run({"S2"}) == 0 and len(fake.calls) == 4
+    path = run_dir / "records.jsonl"
+    lines = path.read_text().splitlines(keepends=True)
+    lost = json.loads(lines[-1])
+    path.write_text("".join(lines[:-1]) + lines[-1][: len(lines[-1]) // 2])  # the last record cut by a crash
+    pending = next(e for e in research.load_journal(run_dir) if e.get("pending") and e["step"] == lost["step"])
+
+    r2, fake2 = runner(run_dir, clock=research.VirtualClock(START + 24 * research.H))
+    assert r2.run({"S2"}) == 0
+    assert len(fake2.calls) == 1  # only the step whose record was lost
+    assert path.read_text().endswith("\n") and (run_dir / "records.torn").is_file()
+    recs = records(run_dir)  # every line parses: the new record did not join the fragment
+    assert len(recs) == 4 and len(research.load_records(run_dir)) == 4
+    state = json.loads((run_dir / "schedule.json").read_text())
+    assert state["spent_usd"] == pytest.approx(sum(rec["cost_usd"] for rec in recs) + pending["estimate_usd"])
+
+    r3, fake3 = runner(run_dir, clock=research.VirtualClock(START + 25 * research.H))
+    assert r3.run({"S2"}) == 0 and fake3.calls == []
+
+
+def test_a_partially_recorded_parallel_step_is_not_done(tmp_path: Path):
+    run_dir = tmp_path / "run"
+    r, _ = runner(run_dir)
+    assert r.run({"S7"}) == 0
+    path = run_dir / "records.jsonl"
+    lines = path.read_text().splitlines(keepends=True)
+    first = [json.loads(line) for line in lines]
+    assert first[0]["pending"] and first[0]["n"] == 5 and all(e["replicas"] == 5 for e in first[1:6])
+    path.write_text("".join(lines[:4]) + lines[4][:20])  # pending + 3 of the 5 replicas, a 4th cut off
+
+    r2, fake2 = runner(run_dir, clock=research.VirtualClock(START + 24 * research.H))
+    assert r2.run({"S7"}) == 0
+    assert len(fake2.calls) == 6  # the parallel step again (5) and the read after it
+    kept = [rec for rec in research.load_records(run_dir) if rec["action"] == "parallel"]
+    assert len(kept) == 5 and len({rec["attempt"] for rec in kept}) == 1 and kept[0]["attempt"] != first[1]["attempt"]
+    all_recs = records(run_dir)
+    state = json.loads((run_dir / "schedule.json").read_text())
+    expected = sum(rec["cost_usd"] for rec in all_recs) + 2 * first[0]["estimate_usd"] / 5
+    assert state["spent_usd"] == pytest.approx(expected)
+    report = (run_dir / "REPORT.md").read_text()
+    assert "5 successful parallel cold requests" in report and "sent again after an interrupted attempt" in report
+    assert all(rec["retry"] for rec in kept) and not any(e.get("retry") for e in first[1:6])
+
+
+@pytest.mark.parametrize("limit", ["nan", "inf", "-1"])
+def test_an_invalid_spend_limit_is_refused(tmp_path: Path, capsys, limit: str):
+    assert research.main(["--dry-run", "--run-dir", str(tmp_path / "x"), "--max-usd", limit]) == 1
+    assert "--max-usd must be" in capsys.readouterr().err
+    assert not (tmp_path / "x" / "records.jsonl").exists()
+
+
+def rec(probe: str, action: str, hours: float, cached: int = 0, written: int = 0, tokens: int = 55_000, **kw):
+    scenario = probe.split("-")[0][:2]
+    usage = {"input": tokens, "cached": cached, "written": written, "output": 1}
+    return {
+        "probe": probe,
+        "scenario": scenario,
+        "action": action,
+        "hours_after_write": hours,
+        "prefix_tokens": tokens,
+        "prefix_key": probe,
+        "ttl": "12h",
+        "usage": usage,
+        "cost_usd": 0.0,
+    } | kw
+
+
+def test_extension_is_attributed_only_with_the_earlier_hit_and_observed_controls():
+    s2 = [rec("S2", "write", 0, written=1), rec("S2", "read", 11, cached=1), rec("S2", "read", 13, cached=1)]
+    alone = " ".join(research.implications("S2", s2))
+    assert "insufficient data" in alone and "a read extends" not in alone
+    missed = [rec("S1-55k-14h", "read", 14.02, written=1), rec("S1-5k-14h", "read", 14, cached=1, tokens=5_000)]
+    assert "a read extends the entry" in " ".join(research.implications("S2", s2, s2 + missed))
+    hit = [rec("S1-55k-14h", "read", 14, cached=1)]
+    assert "does not show" in " ".join(research.implications("S2", s2, s2 + hit))
+    early_miss = [s2[0], rec("S2", "read", 11, written=1), rec("S2", "read", 13, cached=1)]
+    assert "cannot tell" in " ".join(research.implications("S2", early_miss, early_miss + missed))
+    # S4 B: the long entry hit at 13 h after a short read, with no S1 control.
+    s4b = [
+        rec("S4B", "write", 0, written=1),
+        rec("S4B", "read", 11, cached=1, tokens=5_000, prefix_key="S4B"),
+        rec("S4B", "read", 13, cached=1, prefix_key="S4B+S4B+"),
+    ]
+    assert "insufficient data" in " ".join(research.implications("S4", s4b))
+
+
+def test_s5_pairs_by_planned_delay_despite_live_jitter():
+    s1 = [rec("S1-55k-1h", "read", 0.98, cached=1), rec("S1-55k-12.5h", "read", 12.53)]
+    s5 = [rec("S5-prewarm-1h", "read", 1.02, cached=1), rec("S5-prewarm-12.5h", "read", 12.49, cached=1)]
+    lines = research.implications("S5", s5, s1 + s5)
+    assert "planned 1h: prewarmed entry read at 1.02 h [read], normal write (S1, 55k) read at 0.98 h [read]." in lines
+    assert any("did not match normal writes at 2 planned delays" in line for line in lines)
+    assert any("insufficient data" in line for line in research.implications("S5", s5))
+
+
+def test_s7_reports_zero_successful_replicas_as_observed():
+    failed = [rec("S7", "parallel", 0, error="provider error 500", replica=i) for i in range(5)]
+    lines = research.implications("S7", failed)
+    assert any("None of the 5 parallel cold requests succeeded" in line for line in lines)
+    assert not any("write was billed" in line for line in lines)
+    none_written = [rec("S7", "parallel", 0, cached=1, replica=i) for i in range(5)]
+    assert "No successful parallel request billed a write." in research.implications("S7", none_written)

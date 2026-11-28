@@ -494,6 +494,36 @@ def test_a_long_read_that_hit_only_its_short_start_is_no_long_prefix_hit():
     assert any(line.startswith("B: A read extends the entry") for line in research.implications("S3", rows))
 
 
+def test_an_s3_terminal_miss_a_full_ttl_after_the_short_read_does_not_contradict_extension(tmp_path: Path, monkeypatch):
+    # The long entry is written a second after the short one, and a read keeps every entry of its probe exactly 12 h
+    # from the read: the 23 h terminal read misses exactly 12 h after the short read, which fits both outcomes.
+    r = natural_lifetime_runner(tmp_path / "run", monkeypatch, 12, read_extends=False)
+    request, create = research.Runner.request, r.client._create
+
+    def late_long_write(self, run_id, step):
+        if step["probe"].startswith("S3B") and step["action"] == "write" and len(step["prefix"]) == 2:
+            r.clock.now += 1
+        return request(self, run_id, step)
+
+    def read_keeps_the_probe(**req):
+        out = create(**req)
+        if out.usage.input_tokens_details.cached_tokens:
+            scope = (req["model"], req["prompt_cache_key"])
+            for key, (exp, ttl) in r.client.cache.items():
+                if key[:2] == scope:
+                    r.client.cache[key] = (max(exp, r.clock() + 12 * research.H), ttl)
+        return out
+
+    monkeypatch.setattr(research.Runner, "request", late_long_write)
+    r.client.responses.create = read_keeps_the_probe
+    assert r.run({"S3"}) == 0
+    s3 = section((tmp_path / "run" / "REPORT.md").read_text(), "S3")
+    assert "B: end point 13 h: " in s3 and "only the entry that was read lived" in s3
+    assert "a full minimum TTL after the read: consistent with and without extension" in s3
+    assert "was gone less than the minimum TTL" not in s3
+    assert "B: A read extends the entry" in s3
+
+
 def natural_lifetime_runner(run_dir: Path, monkeypatch, lifetime_h: float, read_extends: bool):
     """The fake with 12h entries that naturally live `lifetime_h`; with `read_extends` a read refreshes only the
     entry it hit (the longest boundary it read), so a short read never refreshes the long entry."""

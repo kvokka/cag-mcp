@@ -712,7 +712,9 @@ def write_report(out: Path, corpus: Path, rows: list, overlay: list, systems: li
         text += (
             "## Overlay degradation (cag-mcp on gpt-6-luna)\n\nChanged % is measured on the selected files of the "
             "copy. Level 0 is the base; a later row counts as measured from the cached base when it answered from the "
-            "level-0 snapshot, sent an overlay and read the provider cache.\n\n"
+            "level-0 snapshot, sent an overlay and read the provider cache. File hit, lines overlap and verified "
+            "citations of an edited level count only those measured rows (`n/a` when there are none); overlay.jsonl "
+            "keeps every row.\n\n"
         )
         if problems := check_overlay(overlay):
             text += "**This run could not measure cached overlays:** " + "; ".join(problems) + ".\n\n"
@@ -722,13 +724,15 @@ def write_report(out: Path, corpus: Path, rows: list, overlay: list, systems: li
         )
         for level in OVERLAY_LEVELS:
             rs = [r for r in overlay if r["level"] == level]
-            ratios = [r["verified_ratio"] for r in rs if r["verified_ratio"] is not None]
+            # an edited level's metrics come only from its measured rows: the others answered from fresh snapshots
+            ms = rs if level == 0 else [r for r in rs if r.get("overlay_measured")]
+            ratios = [r["verified_ratio"] for r in ms if r["verified_ratio"] is not None]
             verified = f"{100 * sum(ratios) / len(ratios):.0f}%" if ratios else "n/a"
             changed = rs[0]["changed_percent"] if rs else "n/a"
-            measured = "base" if level == 0 else f"{sum(1 for r in rs if r.get('overlay_measured'))}/{len(rs)}"
+            measured = "base" if level == 0 else f"{len(ms)}/{len(rs)}"
             text += (
                 f"| {level} | {changed} | {len(rs)} | {sum(1 for r in rs if 'error' in r)} | {measured} "
-                f"| {_pct([r['file_hit'] for r in rs])} | {_pct([r['line_overlap'] for r in rs])} | {verified} |\n"
+                f"| {_pct([r['file_hit'] for r in ms])} | {_pct([r['line_overlap'] for r in ms])} | {verified} |\n"
             )
     report = out / "REPORT.md"
     report.write_text(text)

@@ -105,7 +105,32 @@ def test_an_undersized_corpus_is_reported_as_not_measuring_overlays(tmp_path: Pa
     (problem,) = bench.check_overlay(rows)
     assert "cache minimum" in problem
     report = bench.write_report(tmp_path, corpus, [], rows, ["cag:gpt-6-luna"], True).read_text()
-    assert "could not measure cached overlays" in report and "cache minimum" in report and "| 0/1 |" in report
+    assert "could not measure cached overlays" in report and "cache minimum" in report
+    # no measured row: an edited level shows no metrics instead of those of fresh snapshots
+    assert all(r["file_hit"] for r in later)
+    assert all(line.endswith("| 0/1 | n/a | n/a | n/a |") for line in level_rows(report, 5, 10, 25, 50))
+
+
+def level_rows(report: str, *levels: int) -> list[str]:
+    rows = [line for line in report.splitlines() for level in levels if line.startswith(f"| {level} | ")]
+    assert len(rows) == len(levels)
+    return rows
+
+
+def test_an_edited_levels_metrics_count_only_its_measured_rows(tmp_path: Path):
+    tokens = {"uncached": 10, "cached": 2000, "written": 0, "output": 5}
+    good = {"file_hit": True, "line_overlap": True, "verified_ratio": 1.0, "changed_percent": 5}
+    bad = {"file_hit": False, "line_overlap": False, "verified_ratio": 0.0, "changed_percent": 5}
+    ok = {"snapshot": "s1", "overlay_bytes": 40, "tokens": tokens}
+    rows = [
+        {"level": 0, "snapshot": "s1", "overlay_bytes": 0, "tokens": tokens} | good | {"changed_percent": 0},
+        {"level": 5} | ok | good,
+        {"level": 5} | ok | bad | {"snapshot": "s2"},  # a fresh snapshot: not a measured overlay
+    ]
+    (tmp_path / "corpus").mkdir()
+    report = bench.write_report(tmp_path, tmp_path / "corpus", [], rows, ["cag:gpt-6-luna"], True).read_text()
+    assert level_rows(report, 5)[0] == "| 5 | 5 | 2 | 0 | 1/2 | 100% | 100% | 100% |"
+    assert level_rows(report, 0)[0].endswith("| base | 100% | 100% | 100% |")
 
 
 def test_a_failed_level_0_or_a_drifting_row_is_not_a_measured_overlay():

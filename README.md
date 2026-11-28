@@ -378,7 +378,8 @@ the minimum TTL read most of its input from the cache (the whole long prefix, no
 earlier breakpoint), and its control's terminal read missed at an actual age at or up to 0.25 h before the trial's
 hit (a control that missed later fits one natural lifetime between the two ages); and no end point contradicts it.
 A control that lived as long, within 0.25 h, gives "does not show"; a trial whose terminal read missed less than
-one minimum TTL after the read at 11 h gives "did not keep the entry"; anything else (a missing write, a replayed
+one minimum TTL after the read at 11 h (measured between the two dispatch times, since in S3 the short and the
+long entry are written one after the other) gives "did not keep the entry"; anything else (a missing write, a replayed
 request, a missing or failed control, ages too far apart, a miss a full TTL after the read) is reported as observed
 and the extension as inconclusive, since an entry that simply lives longer than the minimum
 gives the same hits. S5 pairs each prewarm read with the S1 55k read of the same planned delay (1, 11, 12.5 and
@@ -464,8 +465,9 @@ measured share), asks about the changed facts and reports accuracy and citation 
 warm-up call: the snapshot and cache written by the measured questions (or by level 0's own questions) are the base,
 and every later level should answer from that snapshot with the edits in the overlay. The harness checks it: level 0
 must succeed on one snapshot that wrote or read the provider cache, and a later row counts as measured only when it
-answered from that snapshot, sent an overlay and read the cache. The report gives the count per level and says
-plainly when the run could not measure cached overlays, for example when level 0 failed or the corpus is below the
+answered from that snapshot, sent an overlay and read the cache. The report gives the count per level, computes
+an edited level's file hit, lines overlap and verified citations from its measured rows only (`n/a` when there are
+none; `overlay.jsonl` keeps every row) and says plainly when the run could not measure cached overlays, for example when level 0 failed or the corpus is below the
 provider's cache minimum.
 
 Results go to `benchmarks/results/<UTC date>/`: `results.jsonl`, `adjudication.jsonl`, `overlay.jsonl`, a generated

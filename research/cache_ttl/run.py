@@ -622,7 +622,8 @@ def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tup
     if _age(t) < ttl:
         return "unknown", f"{at}: {seen}, within the minimum TTL."
     if not _full_hit(t):
-        if _age(t) - _age(e) < ttl:
+        # between the two dispatches: in S3 the ages of e and t count from different writes
+        if (t["actual_ts"] - e["actual_ts"]) / H < ttl:
             return "gone", f"{at}: {seen}: the entry was gone less than the minimum TTL after the read."
         return "unknown", f"{at}: {seen}, a full minimum TTL after the read: consistent with and without extension."
     if not ctl:

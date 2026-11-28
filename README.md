@@ -606,11 +606,13 @@ facts do not tell the versions apart: `old_fact` must be part of `old` and not o
 (and so of `new`) and not of `old`, each as a whole value (whitespace normalized, case folded; `3.13` is not part
 of `3.130`). An edit that keeps the old fact and only
 changes punctuation or adds an aside is refused this way when its facts name what the question asks; the harness
-cannot tell a mislabeled fact. When an expected fact is missing, or an earlier copy of the same text in the file comes first, the run
+cannot tell a mislabeled fact. When an expected fact is missing, or its first match in the file (whitespace normalized, as citations resolve)
+is not the very text the edit put there, such as an earlier copy of the same text, even on the same line, the run
 stops with the edit's id. All levels are checked before the first request. There is no
 warm-up call: the snapshot and cache written by the measured questions (or by level 0's own questions) are the base,
 and every later level should answer from that snapshot with the edits in the overlay. The harness checks it: level 0
-must succeed on one snapshot that wrote or read the provider cache, and a later row counts as measured only when it
+must succeed on one snapshot that wrote or read the provider cache, without an overlay (an overlay at level 0
+means the corpus changed after the base snapshot was taken), and a later row counts as measured only when it
 answered from that snapshot, sent an overlay and read the whole cached base (a read of part of the prefix is no
 answer from the base; a response without usage proves neither). The size of the base is the provider's count of a
 level-0 request itself cut after its cache breakpoint, with its answer schema and reasoning settings (`base_tokens` on

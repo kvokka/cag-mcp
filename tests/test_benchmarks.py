@@ -797,12 +797,57 @@ def test_an_edit_whose_anchor_also_precedes_the_replaced_text_is_refused_before_
     edit = {"id": "e", "path": "docs/limits.md", "old": "Old limit.", "new": "New limit.\nIt is 12."}
     edit |= {"question": "What is the limit?", "anchor": "New limit. It is 12.", "old_fact": "Old", "new_fact": "12"}
     assert bench.apply_edits(root, files, [edit], 0) == files  # level 0 scores `old`, which is unique
-    with pytest.raises(SystemExit, match="resolves to lines 63-64 of docs/limits.md, not to the edited lines 125-126"):
+    with pytest.raises(SystemExit, match="first matches in docs/limits.md outside the text the edit puts there"):
         bench.apply_edits(root, files, [edit], 10)
     client = bench.BenchClient()
-    with pytest.raises(SystemExit, match="not to the edited lines"):
+    with pytest.raises(SystemExit, match="outside the text the edit puts there"):
         bench.run_overlay(tmp_path / "w2", corpus, ["**/*.md"], [edit], tmp_path, client, "")
     assert client.calls == []
+
+
+def test_an_anchor_that_first_matches_unchanged_text_on_the_edited_line_is_refused(tmp_path: Path):
+    # `Python 3.13` already stands on the edited line, before the replaced text: a citation of it would resolve to
+    # that unchanged aside, so a stale answer quoting the aside would count as quoting the edited fact
+    corpus = tmp_path / "corpus"
+    shutil.copytree(FIXTURE / "corpus", corpus)
+    p = corpus / "docs/install.md"
+    old = "Widget requires Python 3.12 or newer."
+    p.write_text(p.read_text().replace(old, "Python 3.13 is not yet tested. " + old))
+    edit = bench.load_jsonl(FIXTURE / "edits.jsonl")[0] | {"anchor": "Python 3.13"}
+    client = bench.BenchClient()
+    with pytest.raises(SystemExit, match="first matches in docs/install.md outside the text the edit puts there"):
+        bench.run_overlay(tmp_path / "w", corpus, ["**/*.md"], [edit], tmp_path, client, "")
+    assert client.calls == []
+    # the control: the fixture's anchor, the whole edited requirement, first matches the replaced text
+    rows = bench.run_overlay(
+        tmp_path / "w2", corpus, ["**/*.md"], [edit | {"anchor": LINE}], tmp_path, ShortClient(), ""
+    )
+    assert all(r["states_fact"] and r["quotes_fact"] for r in rows)
+
+
+def test_a_level_0_answer_with_an_overlay_measures_no_edited_level(tmp_path: Path):
+    # the source corpus grew after the question run took the copy whose snapshot is the base: level 0 then answers
+    # from that snapshot plus an overlay, and the edited levels are not measured against the base
+    corpus, out, work = tmp_path / "src", tmp_path / "out", tmp_path / "work"
+    shutil.copytree(FIXTURE / "corpus", corpus)
+    out.mkdir()
+    work.mkdir()
+    client, edits = ShortClient(), bench.load_jsonl(FIXTURE / "edits.jsonl")[:1]
+    questions = bench.load_jsonl(FIXTURE / "questions.jsonl")[:1]
+    sys_ = bench.Systems(work, bench.copy_corpus(corpus, work, ["**/*.md"]), ["**/*.md"], client, None, "")
+    rows = bench.run_questions(sys_, ["cag:gpt-6-luna"], questions, out, no_judge)
+    with (corpus / "docs/faq.md").open("a") as f:
+        f.write("".join(f"A new FAQ line {i} added upstream while the benchmark ran.\n" for i in range(40)))
+    overlay = bench.run_overlay(work, corpus, ["**/*.md"], edits, out, client, "")
+    assert overlay[0]["overlay_bytes"] and not any(r.get("overlay_measured") for r in overlay[1:])
+    report = bench.write_report(out, corpus, rows, overlay, ["cag:gpt-6-luna"], True).read_text()
+    assert "level 0 answered with an overlay" in report
+    assert all(line.endswith("| 0/1 | n/a | n/a | n/a | n/a | n/a |") for line in level_rows(report, 5, 10, 25, 50))
+    # the control: an unchanged source, level 0 answers from the base alone and every edited level is measured
+    shutil.rmtree(corpus)
+    shutil.copytree(FIXTURE / "corpus", corpus)
+    overlay = bench.run_overlay(work, corpus, ["**/*.md"], edits, out, client, "")
+    assert not overlay[0]["overlay_bytes"] and all(r["overlay_measured"] for r in overlay[1:])
 
 
 def test_results_go_outside_the_corpus_and_hold_only_one_runs_artifacts(tmp_path: Path):

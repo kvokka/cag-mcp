@@ -151,6 +151,14 @@ def _facts(text: str, fact: str) -> list[tuple[int, int]]:
     return [m.span() for m in re.finditer(pattern, _ws(text), re.IGNORECASE)]
 
 
+def _source_span(text: str, quote: str) -> tuple[int, int] | None:
+    """The character span in `text` of the first whitespace-collapsed match of `quote`, as `citations.locate` finds
+    it (end exclusive)."""
+    at = [i for i, ch in enumerate(text) if not ch.isspace() or (i and not text[i - 1].isspace())]
+    i = "".join(" " if text[k].isspace() else text[k] for k in at).find(needle := _ws(quote))
+    return (at[i], at[i + len(needle) - 1] + 1) if needle and i >= 0 else None
+
+
 def has_fact(text: str, fact: str) -> bool:
     """Whether `text` holds `fact` as a whole value (`_facts`)."""
     return bool(_facts(text, fact))
@@ -677,15 +685,15 @@ def apply_edits(root: Path, files: dict[str, str], edits: list[dict], level: int
     """Apply the fact edits, then rewrite whole lines until about `level`% of the selected bytes changed.
 
     `files` are the selected files of the copy at `root`; only those are written. Returns the new contents.
-    Each edit's expected fact (`old` at level 0, `anchor` above) must resolve to the very text the edit replaced, or
-    else the level is refused: a quote of an earlier copy of the same text would be scored as the edited fact. An edit
-    whose `new` text is its `old` one or keeps all of it, or whose anchor is also part of the `old` text (whitespace
-    normalized, as citations match), is refused too: it would score the original fact as the edited one. So is an
-    edit without `old_fact` and `new_fact`, the fact the question asks about before and after it, unless `old_fact` is
-    part of `old` and not of `new`, and `new_fact` part of the anchor and not of `old`, each as a whole value
-    (`has_fact`, as quotes are scored): only then does stating or quoting it tell the two versions apart. The optional
-    `old_answers` and `new_answers`, the other short answers accepted for each version, must each state their own
-    fact and not the other.
+    Each edit's expected fact (`old` at level 0, `anchor` above) must first match, as citations resolve, inside the very
+    text the edit put there, or else the level is refused: a quote of an earlier copy of the same text would be scored
+    as the edited fact. An edit whose `new` text is its `old` one or keeps all of it, or whose anchor is also part of
+    the `old` text (whitespace normalized, as citations match), is refused too: it would score the original fact as the
+    edited one. So is an edit without `old_fact` and `new_fact`, the fact the question asks about before and after it,
+    unless `old_fact` is part of `old` and not of `new`, and `new_fact` part of the anchor and not of `old`, each as a
+    whole value (`has_fact`, as quotes are scored): only then does stating or quoting it tell the two versions apart.
+    The optional `old_answers` and `new_answers`, the other short answers accepted for each version, must each state
+    their own fact and not the other.
     """
     new = dict(files)
     spans: dict[str, tuple[str, int, int]] = {}  # edit id -> (path, start, end) offsets of the text it put there
@@ -745,6 +753,14 @@ def apply_edits(root: Path, files: dict[str, str], edits: list[dict], level: int
             spans[k] = (p, s + delta, end + delta)
         new[path] = text[:at] + fact + text[at + len(e["old"]) :]
         spans[e["id"]] = (path, at, at + len(fact))
+    for e in edits:  # a citation resolves to the anchor's first match, which must be the text the edit put there
+        p, s, end = spans[e["id"]]
+        found = _source_span(new[p], e["anchor"] if level else e["old"])
+        if found and not s <= found[0] <= found[1] <= end:
+            raise SystemExit(
+                f"edit {e['id']}: `{e['anchor'] if level else e['old']}` first matches in {p} outside the text the "
+                f"edit puts there at the {level}% level, so a citation of it resolves to that earlier copy"
+            )
     lines_of = {  # 1-based line range of each edited text; padding never adds or removes lines
         k: (p, new[p].count("\n", 0, s) + 1, new[p].count("\n", 0, max(s, end - 1)) + 1)
         for k, (p, s, end) in spans.items()
@@ -866,7 +882,8 @@ def run_overlay(
 def check_overlay(rows: list[dict]) -> list[str]:
     """Why the run cannot measure cached overlays, if it cannot; marks each later row `overlay_measured`.
 
-    A later row measures an overlay only when level 0 succeeded on one snapshot that the provider cache holds, and
+    A later row measures an overlay only when level 0 succeeded without an overlay on one snapshot that the provider
+    cache holds, and
     the row answered from that snapshot, sent an overlay and read the whole cached base: exactly `base_tokens`, the
     provider's count of a level-0 request cut after its cache breakpoint, schema and reasoning settings included
     (`provider.prefix_tokens`, an upper bound on the tokens up to the breakpoint; the largest when they differ). A read
@@ -889,6 +906,11 @@ def check_overlay(rows: list[dict]) -> list[str]:
         problems.append("a level-0 request failed, so there is no measured base")
     if len({r["snapshot"] for r in ok0}) > 1:
         problems.append("level 0 answered from several snapshots")
+    if any(r["overlay_bytes"] for r in ok0):
+        problems.append(
+            "level 0 answered with an overlay, so the corpus changed after the base snapshot was taken and the edited "
+            "levels would not be measured against that base"
+        )
     if any("tokens" not in r for r in ok0):
         problems.append("a level-0 response carried no usage, so its cache effect is unknown")
     elif ok0 and not any(r["tokens"]["cached"] or r["tokens"]["written"] for r in ok0):

@@ -444,3 +444,38 @@ def test_the_vector_index_is_kept_only_once_every_batch_succeeded(tmp_path: Path
     first, second = bench.run_questions(sys_, ["naive-vector:gpt-6-luna"], [q, q | {"id": "q2"}], tmp_path, no_judge)
     assert "error" in first and "error" not in second and second["answer"]
     assert second["tokens"]["embedding"] > 0 and sys_._chunks and all("vec" in c for c in sys_._chunks)
+
+
+def test_every_system_cites_escaped_and_literal_entity_paths(tmp_path: Path):
+    corpus = tmp_path / "corpus"
+    (corpus / "docs").mkdir(parents=True)
+    (corpus / "docs/R&D.md").write_text("# Budget\n\nResearch budget is seven units.\n")
+    (corpus / "docs/R&amp;D.md").write_text("# Entities\n\nLiteral entity spending is nine units.\n")
+    work = tmp_path / "work"
+    work.mkdir()
+    root = bench.copy_corpus(corpus, work, ["**/*.md"])
+    sys_ = bench.Systems(work, root, ["**/*.md"], bench.BenchClient(), bench.fake_claude, "")
+    questions = [
+        {"id": "rd", "type": "direct", "question": "What is the research budget?"}
+        | {"expected": [{"path": "docs/R&D.md", "anchor": "Research budget is seven units."}]},
+        {"id": "amp", "type": "direct", "question": "What is the literal entity spending?"}
+        | {"expected": [{"path": "docs/R&amp;D.md", "anchor": "Literal entity spending is nine units."}]},
+    ]
+    systems = ["cag:gpt-6-luna", "naive-vector:gpt-6-luna", "full-nocache:gpt-6-luna", "grep:sonnet"]
+    rows = bench.run_questions(sys_, systems, questions, tmp_path, bench.fake_claude)
+    assert len(rows) == 8
+    for r in rows:
+        want = {"rd": "docs/R&D.md", "amp": "docs/R&amp;D.md"}[r["question"]]
+        assert [(c["path"], c["verified"], c["start"]) for c in r["citations"]] == [(want, True, 3)], r
+        assert r["original"]["file_hit"] and r["original"]["line_overlap"], r
+
+
+def test_median_latency_is_the_median_of_successful_rows():
+    rows = [
+        {"system": "s", "original": {"file_hit": True, "line_overlap": True}, "seconds": s, "cost_usd": 0.1}
+        for s in (0.8, 0.2)
+    ]
+    for r in rows:
+        r["adjudicated"] = r["original"]
+    (t,) = bench.summary(rows, ["s"])
+    assert t["median_seconds"] == 0.5

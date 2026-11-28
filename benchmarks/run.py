@@ -28,6 +28,7 @@ import math
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -38,7 +39,7 @@ from pathlib import Path
 from typing import Any
 
 from cag_mcp import citations, provider, reporting
-from cag_mcp.corpus import render_prefix, select
+from cag_mcp.corpus import attr, file_block, render_prefix, select
 from cag_mcp.engine import Engine
 from cag_mcp.fake import FakeClient
 
@@ -249,7 +250,7 @@ class Systems:
         embed_tokens += n
         top = sorted(self._chunks, key=lambda c: -_cosine(qv, c["vec"]))[:k]
         prefix = "Excerpts of the documentation follow; cite the file paths given.\n" + "".join(
-            f'<file path="{c["path"]}">\n{c["text"]}\n</file>\n' for c in top
+            file_block(c["path"], c["text"]) for c in top
         )
         result = self._answer_with(model, prefix, question, {"embedding": embed_tokens})
         embed_cost = provider.embedding_cost_usd(embed_tokens)
@@ -276,7 +277,10 @@ class Systems:
         return {
             "answer": answer["answer"],
             "answered": answer["answered"],
-            "citations": citations.resolve([{"path": c["path"], "quote": c["quote"]} for c in cites], self.files.get),
+            # the grep agent cites raw relative paths; resolve() reads the prompt form, so give it that
+            "citations": citations.resolve(
+                [{"path": attr(c["path"]), "quote": c["quote"]} for c in cites], self.files.get
+            ),
             "tokens": {
                 "uncached": usage.get("input_tokens", 0),
                 "cached": usage.get("cache_read_input_tokens", 0),
@@ -619,7 +623,7 @@ def summary(rows: list[dict], systems: list[str]) -> list[dict]:
     out = []
     for system in systems:
         rs = [r for r in rows if r["system"] == system]
-        ok = sorted((r for r in rs if "error" not in r), key=lambda r: r.get("seconds", 0))
+        ok = [r for r in rs if "error" not in r]
         costs = [r.get("cost_usd") for r in ok]
         out.append(
             {
@@ -631,7 +635,7 @@ def summary(rows: list[dict], systems: list[str]) -> list[dict]:
                     for g in ("original", "adjudicated")
                     for m in ("file_hit", "line_overlap")
                 },
-                "median_seconds": ok[len(ok) // 2]["seconds"] if ok else None,
+                "median_seconds": statistics.median(r["seconds"] for r in ok) if ok else None,
                 "tokens": {k: sum(r.get("tokens", {}).get(k, 0) for r in ok) for k in TOKEN_COLUMNS},
                 "cost_usd": None if not ok or None in costs else round(sum(costs), 6),
             }

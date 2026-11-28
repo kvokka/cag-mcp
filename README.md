@@ -300,17 +300,36 @@ Not confirmed, to be checked by `research/cache_ttl/run.py --smoke` and the rese
 plus a generated `REPORT.md` into a run directory (default `research/cache_ttl/runs/<UTC timestamp>/`).
 
 ```sh
-uv run research/cache_ttl/run.py --smoke                # one small write and read; checks ttl, prewarm, usage fields
+uv run research/cache_ttl/run.py --smoke                # small writes and reads; checks ttl, prewarm, usage fields
 uv run research/cache_ttl/run.py --run-dir research/cache_ttl/runs/main   # the schedule; rerun to resume
 uv run research/cache_ttl/run.py --dry-run              # the whole schedule against the fake client, in seconds
 ```
 
-Every time point uses its own prefix, made unique by a salt at its very start. The schedule and the finished steps
-are persisted in `schedule.json`, so a restarted process resumes where it stopped; late steps run as soon as the
-process is back, and every record carries the planned and the actual UTC time. `--max-usd` (default 10) stops the
-run before the estimated spend would exceed it. `--scenarios S1,S7` runs a subset; `--model` picks the model.
-Scenarios S1 to S8 are those of the PRD; the report states per scenario what was measured and what it implies,
-with the run's date and time in UTC and the versions of cag-mcp, `openai`, `mcp`, Python, uv and Claude Code.
+Every time point uses its own prefix, made unique by a salt at its very start. Every request sets its cache
+boundaries with explicit breakpoints: S3 writes the short prefix, then the long one with breakpoints at both ends;
+S4 writes the long prefix in one piece and never the short one on its own; each canary read carries one breakpoint
+at the end of its own prefix. S3 and S4 each have two arms: A asks the short and the long prefix at the same time T,
+B asks the short prefix at 11 h and the long one at 13 h and 23 h.
+
+The schedule is persisted in `schedule.json`. On restart the finished steps and the spend are taken from
+`records.jsonl`, so a step whose record was written is never sent again, and a run directory refuses to resume
+with another `--model` or with live and dry mode swapped. Late steps run as soon as the process is back; every
+record carries the planned and the actual UTC time and the hours since the actual write of the cache entry it
+reads (a read that missed and wrote the entry again counts as a write).
+
+`--max-usd` (default 10) stops the run, and `--smoke`, before the next request could take the estimated spend over
+the limit. The estimate is a worst case: the whole request (prefix, overlay, question) estimated at 3 bytes per
+token (a cautious choice of the harness, not a provider fact) and billed as a cache write at its TTL, the full
+output cap (`max_output_tokens = 16` on every research request), every parallel copy, and the long-prompt tier
+when the estimate is above 272,000 input tokens. A model without built-in prices is refused. `--scenarios S1,S7`
+runs a subset; `--model` picks the model.
+
+The report has a table per scenario (breakpoints, planned and actual time, hours after the write, result, input,
+cached, written and output tokens, estimated cost with its price tier) and states what was measured and what it
+implies for warm-up, derived from the records; S8 lists the usage of the request above 272,000 input tokens and the
+documented tier it was estimated at. The header gives the run's date and time in UTC, the mode, and the versions
+of cag-mcp, `openai`, `mcp`, Python, uv and Claude Code. A dry-run report is marked as such; its numbers come from
+the fake client and are not provider data.
 
 ## Benchmark harness
 

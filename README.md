@@ -313,8 +313,10 @@ Not confirmed, to be checked by `research/cache_ttl/run.py --smoke` and the rese
 - how the provider matches a request against entries written at other breakpoints (the S3 and S4 canaries of the
   research measure it); the offline fake reads only an entry that ends exactly at one of the request's breakpoints;
 - that `responses.input_tokens.count` (in the SDK types) counts a request as its billed `input_tokens` do and bills
-  nothing, and whether its count of the developer message alone equals the tokens up to that message's last
-  breakpoint or adds framing after it. The research and the benchmark's overlay table use that count as the size of
+  nothing, and whether its count of a request cut after its last breakpoint (the input items up to that breakpoint,
+  with the request's `text` answer schema, `reasoning`, `instructions` and `tools` kept, since the prompt-caching
+  guide places schemas before the breakpoint and says reasoning settings can rewrite the prefix instructions) equals
+  the tokens up to the breakpoint or adds framing after it. The research and the benchmark's overlay table use that count as the size of
   a cached prefix (a request covered its whole prefix only when its cached plus written tokens reach it); if the
   provider adds framing, no request reaches it and every whole-prefix conclusion stays undecided (`--smoke` checks
   that its write reaches the count). The fake counts exactly the tokens up to the breakpoint.
@@ -337,7 +339,10 @@ at the end of its own prefix. S3 and S4 each have two arms: A asks the short and
 B asks the short prefix at 11 h and the long one at 13 h or 23 h. Arm A counts the canary as agreeing only when
 both reads read their whole entry, or neither did (see "whole entry" below); each line shows both cached and input
 token counts. A pair counts only when both reads
-succeeded, every original write of the probe was recorded as billed (in S4 the long one), no request of the probe
+succeeded, every original write of the probe was recorded as billed (in S4 the long one), in S3 the entries were
+prepared as planned (the separate short write wrote its whole prefix, and the long write read that whole entry and
+wrote the rest up to its own breakpoint: a long write that found no short entry and wrote both boundaries at once
+leaves entries written together, not the ones the plan pairs; the same check holds for both S3 B arms), no request of the probe
 was sent again after an interrupted attempt, neither read fell short of a whole-entry read without being a miss, and the two reads ran at most
 300 s apart, measured as the widest distance their unrounded dispatch and return times allow (a pause, a budget stop
 or a slow request can part them); each line shows both actual read
@@ -379,10 +384,11 @@ across the whole range; it rounds only for display, where the age shows as `a to
 that spans the minimum counts neither as within it nor past it, and a miss that may lie within the minimum is
 reported as such, not as an early death.
 
-Before a step's requests, the harness asks the provider to count the input tokens of the request cut after its
-prefix (`responses.input_tokens.count` with the developer message alone, no tail; the endpoint bills nothing) and
-records the count as `breakpoint_tokens`. The prefix is tokenized alike in both, so the count is at least the number of
-tokens up to the last breakpoint. A request reached its breakpoint only when its cached plus written tokens reach that
+Before a step's requests, the harness asks the provider to count the input tokens of the step's request cut after its
+last breakpoint (`responses.input_tokens.count` with the input items up to that breakpoint, no tail, and the request's
+settings that render before it or rewrite it: `text`, `reasoning`, `instructions`, `tools`; the endpoint bills nothing)
+and records the count as `breakpoint_tokens`. The prefix is rendered alike in both, so the count is at least the
+number of tokens up to the last breakpoint; a failed count leaves it unknown. A request reached its breakpoint only when its cached plus written tokens reach that
 count; any framing the provider counts after the breakpoint only makes the count unreachable, and every conclusion that
 needs a whole entry then stays undecided. Usage alone never shows it: the same counters come from a whole prefix and
 a tail or from a shorter cached span and more uncached input, so neither the uncached input nor a comparison among
@@ -392,8 +398,13 @@ read's cached tokens reach it too. Otherwise its coverage is undecided, and its 
 bounds that were observed: at least the most any request of the prefix read or wrote (a later request that covers
 fewer tokens does not shrink it) and at most the count. An S4 short read, whose prefix is never written on its own,
 is thus shown whole only by its own usage against its own count. An original write counts (for the
-lifetime, the canary, the extension controls and the prewarm comparison) only when it reached its breakpoint: a write
-that stopped short leaves an entry of another size than the one tested, not comparable with the other arm's. A read whose entry was not read
+lifetime, the canary, the extension controls, the prewarm comparison and the S6 billing statement) only when it is
+the write that dates the read (the latest write of the prefix that the read's age counts from, so a later rewrite
+replaces the planned write), it reached its breakpoint, and the usage's per-TTL split
+(`cache_write_tokens_details`) bills all of it in the tier the conclusion claims: 12h for S1, S2, S3, S4, S5 and S6,
+30m for the S8 lifetime. A write that stopped short leaves an entry of another size than the one tested, and a write
+billed in another tier, or with no split, one whose lifetime the conclusion does not describe: neither is comparable
+with the other arm's, and the conclusion stays undecided with the raw usage in the table. A read whose entry was not read
 has no cached tokens, or exactly what an earlier request of a shorter prefix of the probe left (the 5k start of an S3
 long read). Any other read is "not shown to have read its whole entry": some cached tokens, or most of the input, are
 no evidence that the whole entry was read. Such a read keeps its raw usage in the table and its
@@ -404,7 +415,7 @@ every read of a probe that, at or before it, had such a replay or a failed reque
 is marked, in the table and wherever the report lists it, as counted from the last observed write while a lost
 attempt may have written the entry later. A
 lifetime conclusion (S1, S8) leaves out reads of unknown age, reads whose original write did not reach its
-breakpoint and the reads of a probe that was sent again after an interrupted attempt, and says which reads it left out; their rows and cost stay in the table. It says
+breakpoint or was not billed in the tier of the lifetime, and the reads of a probe that was sent again after an interrupted attempt, and says which reads it left out; their rows and cost stay in the table. It says
 that no warm-up is needed within the minimum TTL only when a counted read inside the minimum hit and none missed,
 and gives the oldest such hit; with no counted read inside the minimum it says so and draws no conclusion.
 
@@ -455,11 +466,12 @@ ranges; further
 apart, the pair keeps its line and is not counted (an entry may have lived past the younger age and not the older).
 "Did not match" needs a counted difference, "matched" needs all four pairs counted and agreeing, and anything else
 is reported as inconclusive. For the S5-live prewarm the report reads what it met from its own usage and the observed
-write before it (one that reached its breakpoint): on a live entry (a read of the whole entry, no write), part of the entry, which says nothing about a whole
+write before it (one that reached its breakpoint and was billed in the 12h tier): on a live entry (a read of the whole entry, no write), part of the entry, which says nothing about a whole
 live entry, a write that stopped short of its breakpoint, which does not show that it wrote the entry again, or (possibly) past the documented minimum a new write that says nothing about a live entry, or within the
 minimum an entry that was gone. S6 gives each tail's usage and cost, says when a tail neither read nor wrote the cache,
-and makes no claim about the prefix being billed again when no earlier write of it that reached its breakpoint was
-observed, or when a request of
+and makes no claim about the prefix being billed again when the write that dates the entry a tail met (the latest of
+the prefix, a tail's own rewrite included) was not observed, did not reach its breakpoint or was not billed in the 12h
+tier, or when a request of
 the probe was replayed after an interrupted attempt or failed after it may have reached the provider at or before
 that tail (the entry it read may come from the lost write); a tail that missed and wrote the prefix past the
 documented 12 h minimum is reported as a possibly expired prefix, not as a write caused by the tail, and one that
@@ -496,7 +508,8 @@ uv run benchmarks/run.py --corpus tests/fixtures/bench/corpus \
 
 The questions file is JSONL: `id`, `type` (`direct`, `paraphrased`, `multi`, `unanswered`), `question`, and
 `expected` as a list of `{path, anchor}` where the anchor is verbatim text of the file. The edits file is JSONL:
-`id`, `path`, `old`, `new`, `question` and `anchor` (verbatim text of the new fact). Question ids must be unique:
+`id`, `path`, `old`, `new`, `question`, `anchor` (verbatim text of the new fact), and `old_fact` and `new_fact`: the
+fact the question asks about as the `old` and the `new` text state it (`3.12` and `3.13`, say). Question ids must be unique:
 a duplicate id stops the run before any system is asked. The fixtures in
 `tests/fixtures/bench/` show both formats.
 
@@ -573,23 +586,28 @@ lines the edit replaced. Above level 0 the `anchor` must also be part of the edi
 normalized), so text that merely shares a line with the replacement is refused. An edit whose `new` text is its
 `old` text (whitespace normalized: padding alone would make every level look edited) or keeps all of it (the
 original fact would stay in place beside added text), or whose `anchor` is also part of its `old` text (a quote of
-the original fact would then match it), is refused too; when it is missing, or an earlier copy of the same text in the file comes first, the run
+the original fact would then match it), is refused too, and so is an edit without `old_fact` and `new_fact` or whose
+facts do not tell the versions apart: `old_fact` must be part of `old` and not of `new`, `new_fact` part of the anchor
+(and so of `new`) and not of `old` (whitespace normalized, case folded). An edit that keeps the old fact and only
+changes punctuation or adds an aside is refused this way when its facts name what the question asks; the harness
+cannot tell a mislabeled fact. When an expected fact is missing, or an earlier copy of the same text in the file comes first, the run
 stops with the edit's id. All levels are checked before the first request. There is no
 warm-up call: the snapshot and cache written by the measured questions (or by level 0's own questions) are the base,
 and every later level should answer from that snapshot with the edits in the overlay. The harness checks it: level 0
 must succeed on one snapshot that wrote or read the provider cache, and a later row counts as measured only when it
 answered from that snapshot, sent an overlay and read the whole cached base (a read of part of the prefix is no
-answer from the base; a response without usage proves neither). The size of the base is the provider's count of the
-snapshot's prefix alone (`base_tokens` on each level-0 row, from `responses.input_tokens.count` as in the research
-rule above), and it counts only when some level-0 request read or wrote that many tokens (cached plus written): the
-usage alone cannot tell a whole base from a shorter cached span. Otherwise the run reports that it could not measure
-cached overlays and every edited level shows `n/a`; the rows keep their raw usage. The report gives the count per
-level, computes an edited level's file hit, lines overlap and verified citations from its measured rows only (`n/a`
-when there are none; `overlay.jsonl` keeps every row), and beside them the share of measured answers that quote the
-changed fact: a verified citation on the expected lines whose quote is not in the file as it would read with the
-original fact in place (`changed_fact` on each edited row; `n/a` at level 0). A quote the two versions share, such as
-the unchanged start of the edited line, verifies and overlaps the lines, so it scores in the other columns, but it
-does not show that the answer reflects the edit and says plainly when the run could not measure cached overlays, for example when level 0 failed or the corpus is below the
+answer from the base; a response without usage proves neither). The size of the base is the provider's count of a
+level-0 request itself cut after its cache breakpoint, with its answer schema and reasoning settings (`base_tokens` on
+each level-0 row, from `responses.input_tokens.count` as in the research rule above; the largest when they differ), and
+it counts only when some level-0 request read or wrote that many tokens (cached plus written): the usage alone cannot
+tell a whole base from a shorter cached span. Otherwise the run reports that it could not measure cached overlays and
+every edited level shows `n/a`; the rows keep their raw usage. The report gives the count per level and computes every
+metric of an edited level from its measured rows only (`n/a` when there are none; `overlay.jsonl` keeps every row).
+File hit, lines overlap and verified citations show where an answer looked, not which version of the fact it gives: a
+quote of text both versions share, or of an aside added beside the edit, verifies and overlaps the edited lines. So
+two more columns score the fact the question asks about, `old_fact` at level 0 and `new_fact` above it:
+`states_fact`, an answer that states it and not the other version (an answer naming both does not say which holds),
+and `quotes_fact`, a verified citation on the expected lines whose quote holds it. The report says plainly when the run could not measure cached overlays, for example when level 0 failed or the corpus is below the
 provider's cache minimum.
 
 Results go to `benchmarks/results/<UTC date>/` or `--out`, which must lie outside the corpus (the harness refuses it

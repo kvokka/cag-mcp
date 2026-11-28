@@ -280,7 +280,7 @@ class Runner:
         self.spent = 0.0
         self._lock = threading.Lock()  # the parallel copies of S7 add to `spent` at once
         self.keeps_cache = False  # only a dry run's schedule persists the fake's cache; a smoke check never does
-        self.sizes: dict[tuple, int] = {}  # (prefix key, breakpoints) -> the provider's count of the prefix alone
+        self.sizes: dict[tuple, int] = {}  # (prefix key, breakpoints) -> the provider's count up to the last breakpoint
 
     @property
     def state_path(self) -> Path:
@@ -598,8 +598,9 @@ def _before(r: dict[str, Any], rows: list[dict[str, Any]]) -> list[dict[str, Any
 
 def _reached(r: dict[str, Any]) -> bool:
     """Whether the successful request `r` read or wrote everything up to its last breakpoint: its cached plus written
-    tokens reach the provider's count of its prefix alone (`breakpoint_tokens`, from `provider.prefix_tokens`), which
-    is at least the size of that breakpoint, so reaching it leaves no prefix token uncovered. Uncached input alone
+    tokens reach the provider's count of the request cut after it (`breakpoint_tokens`, from
+    `provider.prefix_tokens`), which is at least the size of that breakpoint, so reaching it leaves no prefix token
+    uncovered. Uncached input alone
     cannot show this: the same usage comes from a whole prefix and a tail or from a shorter cached span and more
     uncached input. Without a count nothing is shown."""
     u, size = r.get("usage") or {}, r.get("breakpoint_tokens")
@@ -622,7 +623,7 @@ def _coverage(r: dict[str, Any], rows: list[dict[str, Any]]) -> tuple[int | None
         return max(counts), "counted up to its breakpoint"
     reach = max((x["usage"]["cached"] + x["usage"]["written"] for x in same if "usage" in x), default=0)
     count = r.get("breakpoint_tokens")
-    bound = f"at most {count:,} by the provider's count of the prefix alone" if count is not None else "never counted"
+    bound = f"at most {count:,} by the provider's count up to its breakpoint" if count is not None else "never counted"
     return None, (
         f"no observed request of its prefix reached the size of its breakpoint, which is at least {reach:,} (the most "
         f"any of them read or wrote) and {bound}"
@@ -775,12 +776,17 @@ def _billed_in(r: dict[str, Any], ttl: str) -> bool:
 
 
 def _wrote(rows: list[dict[str, Any]], read: dict[str, Any], ttl: str | None = None) -> bool:
-    """A successful write (or prewarm) step billed a write of the prefix that `read` reads, all of it in the `ttl` tier
-    (by default the read's own), and reached its breakpoint (`_reached`): only then is the entry the one the step was
-    meant to write, comparable with another arm's."""
-    return any(
-        r["action"] in ("write", "prewarm")
+    """The write that dates `read` (the successful request of its probe and prefix at its observed write, `_written`:
+    the planned write, or a later request that wrote the entry again) billed all of it in the `ttl` tier (by default
+    the read's own) and reached its breakpoint (`_reached`): only then is the entry whose age `read` gives the one the
+    step was meant to write, comparable with another arm's. An earlier qualifying write does not do: the entry `read`
+    met is the later one."""
+    w = _written(read)
+    return w is not None and any(
+        r["probe"] == read["probe"]
         and r["prefix_key"] == read["prefix_key"]
+        and "error" not in r
+        and abs(r["actual_ts"] - w["actual_ts"]) < 1e-6
         and _billed_in(r, ttl or read["ttl"])
         and _reached(r)
         for r in rows
@@ -1223,8 +1229,9 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
                     "reached the provider, at or before this one, so the entry it read may come from a lost write: "
                     "this cannot show whether a tail bills the prefix again."
                     if any(ts <= r["actual_ts"] for ts in lost)
-                    else "no earlier write of the prefix billed in the 12h tier that reached its breakpoint was "
-                    "observed, so this cannot show whether a tail bills the prefix again."
+                    else "the write that dates the entry it met (the latest of the prefix) was not observed, or did "
+                    "not reach its breakpoint or bill all of it in the 12h tier, so this cannot show whether a tail "
+                    "bills the prefix again."
                     if ages is None or not _wrote(_before(r, rows), r, "12h")
                     else f"it is not shown to have read the whole prefix ({_cover(r, rows)}), so this cannot show "
                     "whether a tail bills the prefix again."
@@ -1405,7 +1412,7 @@ def smoke(runner: Runner, run_id: str) -> dict[str, Any]:
         "prewarm accepted, writes without output": "error" not in pw and u(pw, "written") > 0 and u(pw, "output") == 0,
         "a read after prewarm hits": u(pw_read, "cached") > 0,
         # without this, the run's report can certify no whole prefix (see _reached)
-        "the write reaches the provider's count of its prefix alone": _reached(write),
+        "the write reaches the provider's count of its request up to its breakpoint": _reached(write),
     }
     out["lowest_reasoning_effort_accepted"] = accepted
     out["spent_usd"] = runner.spent

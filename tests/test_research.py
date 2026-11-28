@@ -347,7 +347,7 @@ def rec(
         "actual_ts": START + hours * research.H,
         "actual_utc": research._iso(START + hours * research.H),
         "prefix_tokens": tokens,
-        "breakpoint_tokens": tokens,  # the provider's count of the prefix alone: a whole read or write reaches it
+        "breakpoint_tokens": tokens,  # the provider's count up to the breakpoint: a whole read or write reaches it
         "prefix_key": probe,
         "ttl": "12h",
         "usage": usage,
@@ -831,7 +831,7 @@ def test_s6_without_an_observed_write_makes_no_billing_claim():
     s6[1]["uncached"] = 55_000
     line = next(line for line in research.implications("S6", s6) if line.startswith("tail"))
     assert (
-        "no earlier write of the prefix billed in the 12h tier that reached its breakpoint was observed" in line
+        "the write that dates the entry it met (the latest of the prefix) was not observed" in line
         and "billed again as a write" not in line
     )
 
@@ -1392,7 +1392,7 @@ def test_an_s4_short_read_needs_independent_evidence_that_it_read_its_whole_pref
         assert (
             "(not counted: the short read is not shown to have taken its whole entry (cached 1,024, written 0; no "
             "observed request of its prefix reached the size of its breakpoint, which is at least 1,024 (the most any "
-            "of them read or wrote) and at most 4,995 by the provider's count of the prefix alone" in line
+            "of them read or wrote) and at most 4,995 by the provider's count up to its breakpoint" in line
         )
     assert "stand in" not in text and "A: 0 of 4 scheduled pairs are complete and valid" in text
     verdict = next(x for x in text.splitlines() if x.startswith("- B: end point 13 h"))
@@ -1415,7 +1415,7 @@ def test_s4_requests_that_all_stop_short_of_their_breakpoints_count_for_nothing(
     # Every long request that reads or writes leaves `shortfall` tokens of its prefix uncached, and every short read
     # caches its prefix less as much (3,978: about 1,024 of 5,002): all requests are equally incomplete, and 200 tokens
     # fit in what a tail could hold, so neither comparing them nor their uncached input shows that any reached its
-    # breakpoint; only the provider's count of the prefix alone does.
+    # breakpoint; only the provider's count up to the breakpoint does.
     text = s4_runner(tmp_path / "short", lambda inp, prefix: prefix, shortfall=shortfall)
     for t in (1, 6, 12.5, 18):
         line = next(x for x in text.splitlines() if x.startswith(f"- A, planned {t:g} h"))
@@ -1487,10 +1487,7 @@ def test_a_write_short_of_its_breakpoint_is_no_original_write_and_no_rebill(cove
         rec("S6", "tail", 1, cached=cover, uncached=rest),
     ]
     lines = [x for x in research.implications("S6", s6) if x.startswith("tail")]
-    assert all(
-        "no earlier write of the prefix billed in the 12h tier that reached its breakpoint was observed" in x
-        for x in lines
-    )
+    assert all("the write that dates the entry it met (the latest of the prefix) was not observed" in x for x in lines)
     assert not any("billed again" in x or "billed as ordinary input" in x for x in lines)
     s6[0]["usage"] |= {
         "written": 55_000,
@@ -1521,7 +1518,7 @@ def test_a_write_short_of_its_breakpoint_is_no_original_write_and_no_rebill(cove
 def test_the_same_usage_is_a_whole_prefix_only_against_the_providers_count(tmp_path: Path):
     # Every request of the trial read or wrote 54,800 of 55,007 input tokens: either a whole 54,800-token prefix and
     # a 207-token tail, or a 55,000-token prefix that left 200 tokens uncached. No bound on the uncached input can tell
-    # the two apart; the provider's count of the prefix alone (`breakpoint_tokens`) decides, and without it nothing is
+    # the two apart; the provider's count up to the breakpoint (`breakpoint_tokens`) decides, and without it nothing is
     # decided.
     def report(count: int | None) -> str:
         rows = trial("S2", 13, {"cached": 54_800}, {"cached": 54_800}, MISS)
@@ -1536,7 +1533,7 @@ def test_the_same_usage_is_a_whole_prefix_only_against_the_providers_count(tmp_p
         text = report(count)
         assert "billed in the 12h tier that reached its breakpoint was recorded for the trial" in text
         assert "supports extension" not in text and "did not restart" not in text
-    # the runner records the count of each request's prefix alone, as the fake bills its whole prefix
+    # the runner records the count of each request up to its breakpoint, as the fake bills its whole prefix
     r, _ = runner(tmp_path)
     assert r.run({"S2"}) == 0
     rows = [x for x in records(r.run_dir) if "error" not in x]
@@ -1632,3 +1629,20 @@ def test_a_write_billed_in_another_tier_qualifies_no_comparison():
     s1[0] = rec("S1-55k-6h", "write", 0, written=55_000)
     text = " ".join(research.implications("S1", s1))
     assert "left out" not in text and "reads that hit at 6 h" in text
+
+
+def test_a_tail_dated_from_a_rewrite_in_another_tier_shows_no_rebill():
+    # The original write and the first tail's rewrite reached the breakpoint, but the provider billed the rewrite at
+    # 30m: the second tail's entry is the 30m one, so its rewrite half an hour later may simply be that entry's expiry.
+    rows = [
+        rec("S6", "write", 0, written=55_000),
+        rec("S6", "tail", 0.5, written=55_000, uncached=7, ttl="30m") | {"ttl": "12h"},
+        rec("S6", "tail", 1, written=55_000, uncached=7, hours_after_write=0.5),
+    ]
+    lines = [x for x in research.implications("S6", rows) if x.startswith("tail")]
+    assert "the write that dates the entry it met (the latest of the prefix) was not observed" in lines[1]
+    assert "billed again" not in lines[1]
+    # the control: the rewrite billed at 12h dates the second tail's rewrite inside the documented minimum
+    rows[1] = rec("S6", "tail", 0.5, written=55_000, uncached=7)
+    lines = [x for x in research.implications("S6", rows) if x.startswith("tail")]
+    assert "the prefix was billed again as a write within the documented minimum" in lines[1]

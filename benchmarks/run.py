@@ -8,7 +8,8 @@ Questions file, one JSON object per line:
      "expected": [{"path": "docs/a.md", "anchor": "a verbatim line or phrase of that file"}]}
 Edits file for the overlay degradation run (--edits), one JSON object per line:
     {"id": "e1", "path": "docs/a.md", "old": "text in the file", "new": "replacement",
-     "question": "a question about the changed fact", "anchor": "verbatim text of the new fact"}
+     "question": "a question about the changed fact", "anchor": "verbatim text of the new fact",
+     "old_fact": "the fact as `old` states it", "new_fact": "the fact as `new` states it"}
 
 The corpus is never modified in place: every system works on a temporary copy that holds only the selected regular
 files, never a `.git` pointer, a `.claude/` directory or the generated `.cag-mcp.toml`. The Claude systems (grep

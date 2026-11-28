@@ -317,9 +317,9 @@ Not confirmed, to be checked by `research/cache_ttl/run.py --smoke` and the rese
   with the request's `text` answer schema, `reasoning`, `instructions` and `tools` kept, since the prompt-caching
   guide places schemas before the breakpoint and says reasoning settings can rewrite the prefix instructions) equals
   the tokens up to the breakpoint or adds framing after it. The research and the benchmark's overlay table use that count as the size of
-  a cached prefix (a request covered its whole prefix only when its cached plus written tokens reach it); if the
-  provider adds framing, no request reaches it and every whole-prefix conclusion stays undecided (`--smoke` checks
-  that its write reaches the count). The fake counts exactly the tokens up to the breakpoint.
+  a cached prefix (a request covered its whole prefix only when its cached plus written tokens equal it; usage above
+  it contradicts the count and decides nothing); if the provider adds framing, no request reaches it and every
+  whole-prefix conclusion stays undecided (`--smoke` checks that its write reaches the count). The fake counts exactly the tokens up to the breakpoint.
 
 ## Cache research harness
 
@@ -388,13 +388,15 @@ Before a step's requests, the harness asks the provider to count the input token
 last breakpoint (`responses.input_tokens.count` with the input items up to that breakpoint, no tail, and the request's
 settings that render before it or rewrite it: `text`, `reasoning`, `instructions`, `tools`; the endpoint bills nothing)
 and records the count as `breakpoint_tokens`. The prefix is rendered alike in both, so the count is at least the
-number of tokens up to the last breakpoint; a failed count leaves it unknown. A request reached its breakpoint only when its cached plus written tokens reach that
-count; any framing the provider counts after the breakpoint only makes the count unreachable, and every conclusion that
+number of tokens up to the last breakpoint; a failed count leaves it unknown. A request reached its breakpoint only when its cached plus written tokens equal that
+count (`provider.whole_prefix`). Usage above the count contradicts it: such a request reached nothing, and while any
+request of the prefix, up to and including a read, covered more than its count, the read's coverage is undecided and
+its line says so (a write above its count is reported as contradicting the count, not as a partial write); any framing the provider counts after the breakpoint only makes the count unreachable, and every conclusion that
 needs a whole entry then stays undecided. Usage alone never shows it: the same counters come from a whole prefix and
 a tail or from a shorter cached span and more uncached input, so neither the uncached input nor a comparison among
 requests (which can all stop equally short) certifies a breakpoint. A read counts as having read its whole entry only
-when some observed request of its probe and prefix, up to and including the read itself, reached the count, and the
-read's cached tokens reach it too. Otherwise its coverage is undecided, and its line gives the raw counters and the
+when some observed request of its probe and prefix, up to and including the read itself, reached the count, none of
+them covered more than its count, and the read's cached tokens reach it too. Otherwise its coverage is undecided, and its line gives the raw counters and the
 bounds that were observed: at least the most any request of the prefix read or wrote (a later request that covers
 fewer tokens does not shrink it) and at most the count. An S4 short read, whose prefix is never written on its own,
 is thus shown whole only by its own usage against its own count. An original write counts (for the
@@ -599,8 +601,10 @@ answered from that snapshot, sent an overlay and read the whole cached base (a r
 answer from the base; a response without usage proves neither). The size of the base is the provider's count of a
 level-0 request itself cut after its cache breakpoint, with its answer schema and reasoning settings (`base_tokens` on
 each level-0 row, from `responses.input_tokens.count` as in the research rule above; the largest when they differ), and
-it counts only when some level-0 request read or wrote that many tokens (cached plus written): the usage alone cannot
-tell a whole base from a shorter cached span. Otherwise the run reports that it could not measure cached overlays and
+it counts only when some level-0 request read or wrote exactly that many tokens (cached plus written): the usage alone
+cannot tell a whole base from a shorter cached span. Usage above the count contradicts it: when a level-0 request
+covered more than its count the base is unknown, and a later row that read more than the base's count is not
+measured. Otherwise the run reports that it could not measure cached overlays and
 every edited level shows `n/a`; the rows keep their raw usage. The report gives the count per level and computes every
 metric of an edited level from its measured rows only (`n/a` when there are none; `overlay.jsonl` keeps every row).
 File hit, lines overlap and verified citations show where an answer looked, not which version of the fact it gives: a

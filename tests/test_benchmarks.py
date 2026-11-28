@@ -1128,16 +1128,17 @@ def test_overlay_accuracy_scores_the_fact_the_question_asks_about(tmp_path: Path
     assert level_rows(report, 0)[0].endswith("| base | 100% | 100% | 100% | 100% | 100% |")
 
 
-def schema_client(short: int) -> bench.BenchClient:
+def schema_client(short: int, counted: int = 120) -> bench.BenchClient:
     """The fixture's client with a 120-token answer schema rendered before the cache breakpoint, as the provider
-    documents: the count of a request that carries `text` includes it, and every cache write and read covers it, less
-    `short` prefix tokens left as uncached input. Every count request is kept in `counted`."""
+    documents: the count of a request that carries `text` adds `counted` tokens for it, and every cache write and read
+    covers it, less `short` prefix tokens left as uncached input. Every count request is kept in `counted`."""
     client = bench.BenchClient()
     create, count, client.counted = client._create, client._count, []
+    kept = client.counted
 
     def counting(**req):
-        client.counted.append(req)
-        return SimpleNamespace(input_tokens=count(**req).input_tokens + (120 if "text" in req else 0))
+        kept.append(req)
+        return SimpleNamespace(input_tokens=count(**req).input_tokens + (counted if "text" in req else 0))
 
     def created(**req):
         out = create(**req)
@@ -1205,3 +1206,26 @@ def test_the_count_request_is_the_request_cut_after_its_last_breakpoint():
         model="gpt-6-luna", prefix="a", tail=["q"], ttl="12h", effort=None, cache=False
     )
     assert bench.provider.prefix_tokens(client, plain) is None and len(sent) == 1
+
+
+def test_usage_above_the_count_of_the_base_measures_no_overlay(tmp_path: Path):
+    # The base is 2,132 tokens and every write and read covers 2,032 of them, but the provider counts only 1,932 up to
+    # the breakpoint: the count is at least the size of the base, so usage above it contradicts it and decides nothing.
+    edits = bench.load_jsonl(FIXTURE / "edits.jsonl")
+    rows = bench.run_overlay(
+        tmp_path / "w", FIXTURE / "corpus", ["**/*.md"], edits, tmp_path, schema_client(100, -80), ""
+    )
+    assert all(r["base_tokens"] == 1_932 for r in rows if r["level"] == 0)
+    later = [r for r in rows if r["level"]]
+    assert all(r["tokens"]["cached"] == 2_032 and r["not_measured"] == "no cached level-0 base" for r in later)
+    (problem,) = bench.check_overlay(rows)
+    assert "the usage contradicts the count" in problem
+    report = bench.write_report(tmp_path, FIXTURE / "corpus", [], rows, ["cag:gpt-6-luna"], True).read_text()
+    assert all(line.endswith("| 0/2 | n/a | n/a | n/a | n/a | n/a |") for line in level_rows(report, 5, 10, 25, 50))
+    # a later row that read more than the base's count is not measured either
+    tokens = {"uncached": 10, "cached": 2_000, "written": 0, "output": 5}
+    ok = {"snapshot": "s1", "overlay_bytes": 40, "tokens": tokens}
+    rows = [{"level": 0, "base_tokens": 2_000} | ok | {"overlay_bytes": 0}, {"level": 5} | ok]
+    rows.append({"level": 5} | ok | {"tokens": tokens | {"cached": 2_100}})
+    assert bench.check_overlay(rows) == [] and [r["overlay_measured"] for r in rows[1:]] == [True, False]
+    assert "more than the 2,000 the provider counts" in rows[2]["not_measured"]

@@ -171,6 +171,16 @@ def prefix_tokens(client: Any, request: dict[str, Any], api_key: str | None = No
         return None
 
 
+def whole_prefix(cached: int, written: int, count: int | None) -> bool | None:
+    """Whether a request that read `cached` and wrote `written` tokens covered everything up to its last breakpoint,
+    by `count`, its `prefix_tokens`: True when they cover exactly the count, False when fewer. None when this is
+    undecided: no count, or usage above it. The count is at least the size of the prefix, so a request that covered
+    more contradicts it, and neither number can then be trusted as the size of the prefix."""
+    if count is None or cached + written > count:
+        return None
+    return cached + written == count
+
+
 def redact(message: str, *secrets: str | None) -> str:
     for secret in secrets:
         if secret:

@@ -819,12 +819,13 @@ def check_overlay(rows: list[dict]) -> list[str]:
     """Why the run cannot measure cached overlays, if it cannot; marks each later row `overlay_measured`.
 
     A later row measures an overlay only when level 0 succeeded on one snapshot that the provider cache holds, and
-    the row answered from that snapshot, sent an overlay and read the whole cached base: at least `base_tokens`, the
+    the row answered from that snapshot, sent an overlay and read the whole cached base: exactly `base_tokens`, the
     provider's count of a level-0 request cut after its cache breakpoint, schema and reasoning settings included
     (`provider.prefix_tokens`, an upper bound on the tokens up to the breakpoint; the largest when they differ). A read
     of only part of the prefix is no answer from the base. The base is known only when a level-0 request read or wrote
-    that many tokens (cached plus written); the usage alone cannot show it, since the same counters come from a whole
-    prefix or a shorter cached span, so otherwise the base is unknown.
+    exactly that many tokens (cached plus written, `provider.whole_prefix`); the usage alone cannot show it, since the
+    same counters come from a whole prefix or a shorter cached span, so otherwise the base is unknown. Usage above the
+    count contradicts it: at level 0 the base is then unknown, and a later row that read more is not measured.
     """
     level0 = [r for r in rows if r["level"] == 0]
     ok0 = [r for r in level0 if "error" not in r]
@@ -839,9 +840,17 @@ def check_overlay(rows: list[dict]) -> list[str]:
         problems.append(
             "level 0 neither wrote nor read the provider cache (is the corpus below the provider's cache minimum?)"
         )
-    elif ok0 and not any(
-        r.get("base_tokens") is not None and r["tokens"]["cached"] + r["tokens"]["written"] >= r["base_tokens"]
+    elif ok0 and any(
+        r.get("base_tokens") is not None and r["tokens"]["cached"] + r["tokens"]["written"] > r["base_tokens"]
         for r in ok0
+    ):
+        problems.append(
+            "a level-0 request read or wrote more tokens than the provider counts in it up to its cache breakpoint, "
+            "which is at least the size of the base: the usage contradicts the count, so the size of the base is "
+            "unknown"
+        )
+    elif ok0 and not any(
+        provider.whole_prefix(r["tokens"]["cached"], r["tokens"]["written"], r.get("base_tokens")) for r in ok0
     ):
         problems.append(
             "no level-0 request read or wrote as many tokens as the provider counts in it up to its cache breakpoint "
@@ -866,6 +875,11 @@ def check_overlay(rows: list[dict]) -> list[str]:
                 why.append("the response carried no usage, so its cache read is unknown")
             elif not r["tokens"]["cached"]:
                 why.append("nothing was read from the provider cache")
+            elif r["tokens"]["cached"] > cover:
+                why.append(
+                    f"it read {r['tokens']['cached']:,} cached tokens, more than the {cover:,} the provider counts "
+                    "up to the base's cache breakpoint: the usage contradicts the count, so what it read is unknown"
+                )
             elif r["tokens"]["cached"] < cover:
                 why.append(
                     f"only part of the cached base was read ({r['tokens']['cached']:,} of the {cover:,} tokens the "

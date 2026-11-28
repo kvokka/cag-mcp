@@ -1654,3 +1654,39 @@ def test_a_tail_dated_from_a_rewrite_in_another_tier_shows_no_rebill():
     rows[1] = rec("S6", "tail", 0.5, written=55_000, uncached=7)
     lines = [x for x in research.implications("S6", rows) if x.startswith("tail")]
     assert "the prefix was billed again as a write within the documented minimum" in lines[1]
+
+
+@pytest.mark.parametrize("count", [54_800, 54_900])
+def test_usage_above_the_providers_count_shows_no_whole_prefix(count: int):
+    # A write and read of 54,900 tokens against a count up to the breakpoint of `count`: the count is at least the
+    # size of the prefix, so 54,900 > 54,800 contradicts it and decides nothing; 54,900 of 54,900 is the control.
+    agree = count == 54_900
+    s1 = [
+        rec("S1-55k-6h", "write", 0, written=54_900, breakpoint_tokens=count),
+        rec("S1-55k-6h", "read", 6, cached=54_900, breakpoint_tokens=count),
+    ]
+    text = " ".join(research.implications("S1", s1))
+    assert ("1 reads (S1-55k-6h) are left out of the lifetime" in text) is not agree
+    assert ("No read missed before the documented 12h minimum" in text) is agree
+    # S2: the same counters in both arms of an extension trial
+    rows = trial("S2", 13, {"cached": 54_900}, {"cached": 54_900}, {"cached": 0, "written": 54_900})
+    for r in rows:
+        r["breakpoint_tokens"] = count
+        if r["action"] == "write":
+            r["usage"] |= {"written": 54_900, "written_12h": 54_900}
+    assert ("The read at 11 h supports extension" in s2(rows)) is agree
+    # S6: a tail that read more than the count is not shown to have read the whole prefix
+    s6 = [
+        rec("S6", "write", 0, written=54_900, breakpoint_tokens=count),
+        rec("S6", "tail", 0.5, cached=54_900, uncached=7, breakpoint_tokens=count),
+    ]
+    (line,) = [x for x in research.implications("S6", s6) if x.startswith("tail")]
+    assert ("the prefix was not billed again as a write" in line) is agree
+    # S5-live: a prewarm that wrote more than the count is no partial write and no rewrite either
+    live = [
+        rec("S5-live", "write", 0, written=54_900, breakpoint_tokens=54_900),
+        rec("S5-live", "prewarm", 1, written=54_900, breakpoint_tokens=count),
+    ]
+    line = next(x for x in research.implications("S5", live) if x.startswith("S5-live prewarm ["))
+    assert ("found no entry and wrote it again" in line) is agree
+    assert ("its usage contradicts the count" in line) is not agree and "a partial write" not in line

@@ -598,26 +598,40 @@ def _before(r: dict[str, Any], rows: list[dict[str, Any]]) -> list[dict[str, Any
 
 def _reached(r: dict[str, Any]) -> bool:
     """Whether the successful request `r` read or wrote everything up to its last breakpoint: its cached plus written
-    tokens reach the provider's count of the request cut after it (`breakpoint_tokens`, from
-    `provider.prefix_tokens`), which is at least the size of that breakpoint, so reaching it leaves no prefix token
-    uncovered. Uncached input alone
-    cannot show this: the same usage comes from a whole prefix and a tail or from a shorter cached span and more
-    uncached input. Without a count nothing is shown."""
-    u, size = r.get("usage") or {}, r.get("breakpoint_tokens")
-    if "error" in r or "input" not in u or size is None:
+    tokens are exactly the provider's count of the request cut after it (`breakpoint_tokens`, from
+    `provider.prefix_tokens`, `provider.whole_prefix`). Uncached input alone cannot show this: the same usage comes
+    from a whole prefix and a tail or from a shorter cached span and more uncached input. Without a count, or with
+    usage above it (`_contradicts`), nothing is shown."""
+    u = r.get("usage") or {}
+    if "error" in r or "input" not in u:
         return False
-    return u["cached"] + u["written"] >= size
+    return provider.whole_prefix(u["cached"], u["written"], r.get("breakpoint_tokens")) is True
+
+
+def _contradicts(r: dict[str, Any]) -> bool:
+    """Whether `r` read or wrote more tokens than the provider counts up to its breakpoint, which is at least the
+    size of that prefix: its usage and the count contradict each other, so neither gives the size."""
+    u, count = r.get("usage") or {}, r.get("breakpoint_tokens")
+    return "error" not in r and "input" in u and count is not None and u["cached"] + u["written"] > count
 
 
 def _coverage(r: dict[str, Any], rows: list[dict[str, Any]]) -> tuple[int | None, str]:
     """The tokens up to `r`'s breakpoint that a whole-entry read takes, and where that number comes from; None (with
-    the bounds that were observed) when no observed request of its probe and prefix up to `r` (`r` included) reached
-    the provider's count of the prefix (`_reached`), the only independent evidence of the breakpoint's size.
+    the bounds that were observed) when no observed request of its probe and prefix up to `r` (`r` included) covered
+    exactly the provider's count of the prefix (`_reached`), the only independent evidence of the breakpoint's size,
+    or when any of them covered more than its count (`_contradicts`): the evidence then contradicts itself.
 
     Otherwise the size lies between the most that any of them covered (cached plus written: a lower bound, which a
     later request that covers fewer tokens does not shrink) and that count (an upper bound), and is undecided.
     """
     same = [x for x in _before(r, rows) if x["prefix_key"] == r["prefix_key"]] + [r]
+    if bad := [x for x in same if _contradicts(x)]:
+        x = bad[0]
+        return None, (
+            f"a request of its prefix read or wrote {x['usage']['cached'] + x['usage']['written']:,} tokens, more "
+            f"than the {x['breakpoint_tokens']:,} the provider counts up to its breakpoint: the usage contradicts the "
+            "count, so the size of its breakpoint is undecided"
+        )
     if proof := [x for x in same if _reached(x)]:  # the largest count, should blocks split the prefix differently
         counts = [x["breakpoint_tokens"] for x in proof + [r] if x.get("breakpoint_tokens") is not None]
         return max(counts), "counted up to its breakpoint"
@@ -1088,7 +1102,9 @@ def _live_prewarm(rows: list[dict[str, Any]]) -> list[str]:
         elif u["written"] and not _reached(pw):
             out.append(
                 f"{head}, {since}: it wrote {u['written']:,} tokens but is not shown to have reached its breakpoint "
-                f"({_cover(pw, probe)}): a partial write, which does not show that it wrote the entry again."
+                f"({_cover(pw, probe)}): "
+                + ("its usage contradicts the count" if _contradicts(pw) else "a partial write")
+                + ", which does not show that it wrote the entry again."
             )
         elif u["written"] and hi >= ttl:
             past = "past" if lo >= ttl else "possibly past"
@@ -1229,7 +1245,7 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
                     if ages is None or not _wrote(_before(r, rows), r, "12h")
                     else f"it is not shown to have read the whole prefix ({_cover(r, rows)}), so this cannot show "
                     "whether a tail bills the prefix again."
-                    if state == "partial"
+                    if state == "partial" or cover is None  # None: its usage contradicts the count
                     else "the prefix was not billed again as a write and the tail was billed as ordinary input."
                     if state == "full" and not u["written"]
                     else f"the whole prefix was read and {u['written']:,} more tokens were written after it."

@@ -1,0 +1,189 @@
+"""Everything specific to the OpenAI Responses API lives here: request shape, usage fields, prices, errors.
+
+Facts are from the installed `openai` SDK types (`ResponseCreateParams`, `PromptCacheOptions`, `ResponseUsage`)
+and the provider documentation; README.md lists which of them could not be confirmed without a live call.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from typing import Any
+
+import openai
+
+# USD per 1M tokens, from the model pages at developers.openai.com (checked 2026-11-28).
+PRICES: dict[str, dict[str, float]] = {
+    "gpt-6-luna": {"input": 0.10, "cached_input": 0.01, "output": 0.50},
+    "gpt-6.1-terra": {"input": 1.00, "cached_input": 0.05, "output": 5.00},
+}
+# Both model pages list reasoning efforts `none, low, medium (default), high, xhigh, max`.
+LOWEST_REASONING_EFFORT: dict[str, str] = {"gpt-6-luna": "none", "gpt-6.1-terra": "none"}
+# A cache write is billed instead of ordinary input at this multiple of the input price (prompt-caching guide).
+WRITE_MULTIPLIER = {"30m": 1.25, "12h": 2.5}
+TTL_SECONDS = {"30m": 30 * 60, "12h": 12 * 3600}
+MIN_CACHEABLE_TOKENS = 1024
+
+ANSWER_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["answer", "answered", "citations"],
+    "properties": {
+        "answer": {"type": "string", "description": "A brief answer, a few sentences at most."},
+        "answered": {"type": "boolean", "description": "Whether the documentation answers the question."},
+        "citations": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["path", "quote"],
+                "properties": {
+                    "path": {"type": "string"},
+                    "quote": {"type": "string", "description": "A short verbatim excerpt of the file."},
+                },
+            },
+        },
+    },
+}
+
+
+class ProviderError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Usage:
+    input: int = 0
+    cached: int = 0  # billed cache reads
+    written: int = 0  # cache writes, billed instead of ordinary input
+    written_30m: int = 0
+    written_12h: int = 0
+    output: int = 0
+
+    @property
+    def uncached(self) -> int:
+        return max(self.input - self.cached - self.written, 0)
+
+
+def reasoning_effort(model: str, configured: str | None) -> str | None:
+    return configured or LOWEST_REASONING_EFFORT.get(model)
+
+
+def make_client(provider: str, api_key: str | None, url: str) -> Any:
+    if provider == "fake":
+        from cag_mcp.fake import FakeClient
+
+        return FakeClient()
+    if not api_key:
+        raise ProviderError("no API key: set CAG_MCP_API_KEY or OPENAI_API_KEY, or api_key in the user config file")
+    return openai.OpenAI(api_key=api_key, base_url=url, max_retries=2)
+
+
+def build_request(
+    *,
+    model: str,
+    prefix: str,
+    tail: list[str],
+    ttl: str,
+    effort: str | None,
+    cache_key: str | None = None,
+    prewarm: bool = False,
+    structured: bool = True,
+) -> dict[str, Any]:
+    """The prefix goes first, unchanged, so it can be cached; each `tail` part is a later user message."""
+    request: dict[str, Any] = {
+        "model": model,
+        "input": [{"role": "developer", "content": prefix}] + [{"role": "user", "content": t} for t in tail],
+        "prompt_cache_options": {"ttl": ttl},
+        "store": False,
+    }
+    if prewarm:
+        request["prompt_cache_options"]["prewarm"] = True
+    if cache_key:
+        request["prompt_cache_key"] = cache_key
+    if effort:
+        request["reasoning"] = {"effort": effort}
+    if structured:
+        request["text"] = {
+            "format": {"type": "json_schema", "name": "cag_answer", "strict": True, "schema": ANSWER_SCHEMA}
+        }
+    return request
+
+
+def request_bytes(request: dict[str, Any]) -> int:
+    return sum(len(item["content"].encode()) for item in request["input"])
+
+
+def redact(message: str, *secrets: str | None) -> str:
+    for secret in secrets:
+        if secret:
+            message = message.replace(secret, "[redacted]")
+    return re.sub(r"sk-[A-Za-z0-9_\-*]{6,}", "[redacted]", message)
+
+
+def create(client: Any, request: dict[str, Any], api_key: str | None = None) -> Any:
+    """One Responses API call; provider failures become a ProviderError that never contains the key."""
+    try:
+        return client.responses.create(**request)
+    except openai.APIStatusError as e:
+        raise ProviderError(redact(f"provider error {e.status_code}: {e.message}", api_key)) from None
+    except openai.APIConnectionError as e:
+        raise ProviderError(redact(f"cannot reach the provider: {e}", api_key)) from None
+    except openai.OpenAIError as e:
+        raise ProviderError(redact(f"provider error: {e}", api_key)) from None
+
+
+def usage_of(response: Any) -> Usage:
+    u = getattr(response, "usage", None)
+    if u is None:
+        return Usage()
+    details = u.input_tokens_details
+    writes = details.cache_write_tokens_details
+    return Usage(
+        input=u.input_tokens,
+        cached=details.cached_tokens or 0,
+        written=details.cache_write_tokens or 0,
+        written_30m=writes.ttl_30m_tokens if writes else 0,
+        written_12h=writes.ttl_12h_tokens if writes else 0,
+        output=u.output_tokens,
+    )
+
+
+def parse_answer(response: Any) -> dict[str, Any]:
+    try:
+        data = json.loads(response.output_text)
+    except (TypeError, ValueError):
+        raise ProviderError("the model returned no valid JSON answer") from None
+    if not isinstance(data, dict) or not isinstance(data.get("answer"), str):
+        raise ProviderError("the model returned an answer that does not match the schema")
+    citations = [c for c in data.get("citations") or [] if isinstance(c, dict)]
+    return {
+        "answer": data["answer"],
+        "answered": bool(data.get("answered", True)),
+        "citations": [{"path": str(c.get("path", "")), "quote": str(c.get("quote", ""))} for c in citations],
+    }
+
+
+def prices_for(model: str, overrides: dict[str, dict[str, float]] | None = None) -> dict[str, float] | None:
+    table = dict(PRICES.get(model, {})) | dict((overrides or {}).get(model, {}))
+    return table if {"input", "cached_input", "output"} <= table.keys() else None
+
+
+def cost_usd(usage: Usage, prices: dict[str, float] | None, default_ttl: str = "12h") -> float | None:
+    """Estimated cost; None when the model has no known prices."""
+    if prices is None:
+        return None
+    split = usage.written_30m + usage.written_12h
+    unsplit = max(usage.written - split, 0)  # writes without the per-TTL split: bill at the configured TTL
+    write_units = (
+        usage.written_30m * WRITE_MULTIPLIER["30m"]
+        + usage.written_12h * WRITE_MULTIPLIER["12h"]
+        + unsplit * WRITE_MULTIPLIER[default_ttl]
+    )
+    return (
+        usage.uncached * prices["input"]
+        + write_units * prices["input"]
+        + usage.cached * prices["cached_input"]
+        + usage.output * prices["output"]
+    ) / 1_000_000

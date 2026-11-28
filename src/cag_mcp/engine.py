@@ -1,0 +1,295 @@
+"""The work behind the tools: choose a snapshot, ask, verify citations, report status."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from cag_mcp import citations, provider, store
+from cag_mcp.config import PROJECT_FILE, Config, ConfigError, Settings, load_config
+from cag_mcp.corpus import Selection, select
+from cag_mcp.overlay import Overlay, compute
+from cag_mcp.provider import ProviderError
+
+ClientFactory = Callable[[Settings], Any]
+
+
+class CorpusError(Exception):
+    pass
+
+
+UserError = (ConfigError, ProviderError, CorpusError)
+
+
+def default_client_factory(s: Settings) -> Any:
+    return provider.make_client(s.provider, s.api_key, s.url)
+
+
+@dataclass
+class Choice:
+    snapshot: store.Snapshot | None  # None: the next question builds a new snapshot
+    overlay: Overlay
+    reason: str
+
+
+def _tokens(nbytes: int, ratio: float) -> int:
+    return round(nbytes / ratio)
+
+
+def _limit_problems(s: Settings, overlay_tokens: int, snapshot_tokens: int) -> list[str]:
+    problems = []
+    if s.overlay_max_percent and overlay_tokens > snapshot_tokens * s.overlay_max_percent / 100:
+        problems.append(f"over overlay.max_percent ({s.overlay_max_percent}% of the snapshot)")
+    if s.overlay_max_tokens and overlay_tokens > s.overlay_max_tokens:
+        problems.append(f"over overlay.max_tokens ({s.overlay_max_tokens})")
+    return problems
+
+
+def _overlay_for(snap: store.Snapshot, sel: Selection, s: Settings) -> Overlay:
+    """Diff only the files whose hash differs from the manifest."""
+    hashes = {p: store.hash_text(t) for p, t in sel.files.items()}
+    changed = [p for p, meta in snap.files.items() if hashes.get(p) != meta["sha256"]]
+    old = snap.contents([p for p in changed if p in sel.files]) | {p: "" for p in changed if p not in sel.files}
+    current = {p: sel.files[p] for p in changed if p in sel.files}
+    current |= {p: t for p, t in sel.files.items() if p not in snap.files}
+    return compute(old, current, s.overlay_whole_file_percent)
+
+
+class Engine:
+    def __init__(
+        self,
+        project_root: Path,
+        env: dict[str, str] | None = None,
+        client_factory: ClientFactory = default_client_factory,
+        clock: Callable[[], float] = time.time,
+    ):
+        self.project_root = project_root
+        self.env = env
+        self.client_factory = client_factory
+        self.clock = clock
+        self._clients: dict[tuple, Any] = {}
+
+    # --- helpers -----------------------------------------------------------------------------------------------
+
+    def _config(self) -> Config | None:
+        return load_config(self.project_root, self.env)
+
+    def hint(self) -> str:
+        return (
+            f"cag-mcp is not configured for {self.project_root}: there is no {PROJECT_FILE} at the project root. "
+            f"Use the `init` skill to create one."
+        )
+
+    def _settings(self, cfg: Config, corpus: str) -> Settings:
+        if corpus not in cfg.corpora:
+            raise CorpusError(f"no corpus `{corpus}` in {PROJECT_FILE}; defined: {', '.join(sorted(cfg.corpora))}")
+        return cfg.corpora[corpus]
+
+    def _client(self, s: Settings) -> Any:
+        key = (s.provider, s.api_key, s.url)
+        if key not in self._clients:
+            self._clients[key] = self.client_factory(s)
+        return self._clients[key]
+
+    def _select(self, s: Settings) -> Selection:
+        sel = select(self.project_root, s.include, s.exclude, s.respect_gitignore)
+        if not sel.files:
+            raise CorpusError(f"corpus `{s.name}` selects no files; check include/exclude in {PROJECT_FILE}")
+        return sel
+
+    def _cdir(self, s: Settings) -> Path:
+        return store.corpus_dir(s.state_dir, self.project_root, s.name)
+
+    def choose(self, s: Settings, sel: Selection) -> Choice:
+        """Among snapshots predicted alive, the smallest overlay within both limits; else a new snapshot."""
+        now = self.clock()
+        live = []
+        for snap in store.snapshots(self._cdir(s)):
+            lg = snap.ledger()
+            if snap.model == s.model and lg.alive(now, s.cache_read_extends_ttl):
+                live.append((_overlay_for(snap, sel, s), -(lg.last_write or 0), snap.id, snap, lg))
+        if not live:
+            return Choice(None, Overlay(), "no snapshot with a live cache")
+        ov, _, _, snap, lg = min(live, key=lambda t: (t[0].size, t[1], t[2]))
+        if ov.empty:
+            return Choice(snap, ov, "live cache, no changes")
+        if not s.overlay_enabled:
+            return Choice(None, Overlay(), "files changed and the overlay is disabled")
+        problems = _limit_problems(s, _tokens(ov.size, lg.ratio()), lg.prefix_tokens())
+        if problems:
+            return Choice(None, Overlay(), "smallest overlay is " + " and ".join(problems))
+        return Choice(snap, ov, "live cache with an overlay within limits")
+
+    def _build(self, s: Settings, sel: Selection) -> store.Snapshot:
+        est = _tokens(sum(len(t.encode()) for t in sel.files.values()), store.DEFAULT_BYTES_PER_TOKEN)
+        if est > s.max_input_tokens:
+            raise CorpusError(
+                f"corpus `{s.name}` is about {est:,} tokens, over max_input_tokens ({s.max_input_tokens:,}); "
+                f"narrow include/exclude or split it into several corpora"
+            )
+        now = self.clock()
+        store.cleanup(self._cdir(s), now)
+        return store.build(self._cdir(s), sel.files, s.model, s.cache_ttl, now)
+
+    def _send(self, s: Settings, snap: store.Snapshot, request: dict[str, Any]) -> Any:
+        """Send one request; a cold write is serialized so parallel questions wait for one write."""
+        client = self._client(s)
+
+        def call(predicted: bool) -> Any:
+            response = provider.create(client, request, s.api_key)
+            snap.record(
+                provider.usage_of(response), predicted, s.cache_ttl, provider.request_bytes(request), self.clock()
+            )
+            return response
+
+        if snap.ledger().alive(self.clock(), s.cache_read_extends_ttl):
+            return call(True)
+        with store.file_lock(snap.path / "write.lock"):
+            if not snap.ledger().alive(self.clock(), s.cache_read_extends_ttl):
+                return call(False)
+        return call(True)
+
+    # --- tools -------------------------------------------------------------------------------------------------
+
+    def ask(self, question: str, corpus: str = "default") -> str:
+        cfg = self._config()
+        if cfg is None:
+            return self.hint()
+        if not question.strip():
+            raise CorpusError("the question is empty")
+        s = self._settings(cfg, corpus)
+        sel = self._select(s)
+        choice = self.choose(s, sel)
+        snap = choice.snapshot or self._build(s, sel)
+        tail = ([choice.overlay.text] if not choice.overlay.empty else []) + [f"Question: {question.strip()}"]
+        request = provider.build_request(
+            model=s.model,
+            prefix=snap.prefix().decode(),
+            tail=tail,
+            ttl=s.cache_ttl,
+            effort=provider.reasoning_effort(s.model, s.reasoning_effort),
+            cache_key=f"cag-mcp-{snap.id}",
+        )
+        if (est := _tokens(provider.request_bytes(request), snap.ledger().ratio())) > s.max_input_tokens:
+            raise CorpusError(f"the request is about {est:,} tokens, over max_input_tokens ({s.max_input_tokens:,})")
+        answer = provider.parse_answer(self._send(s, snap, request))
+        resolved = citations.resolve(answer["citations"], sel.files)
+        lines = [answer["answer"].strip()]
+        if not answer["answered"]:
+            lines.insert(0, "The documentation does not answer this question.")
+        if resolved:
+            lines += ["", "Citations:"] + [f"- {citations.format_citation(c)}" for c in resolved]
+        return "\n".join(lines)
+
+    def rebuild(self, corpus: str = "default") -> str:
+        cfg = self._config()
+        if cfg is None:
+            return self.hint()
+        s = self._settings(cfg, corpus)
+        sel = self._select(s)
+        snap = self._build(s, sel)
+        lg = snap.ledger()
+        return (
+            f"Snapshot {snap.id} of corpus `{s.name}`: {len(sel.files)} files, about {lg.prefix_tokens():,} tokens. "
+            f"Its provider cache is written by the next question."
+        )
+
+    def status(self, corpus: str | None = None) -> str:
+        cfg = self._config()
+        if cfg is None:
+            return self.hint()
+        names = [corpus] if corpus else sorted(cfg.corpora)
+        return "\n\n".join(self._status_one(self._settings(cfg, n)) for n in names)
+
+    def _status_one(self, s: Settings) -> str:
+        now = self.clock()
+        out = [f"## corpus `{s.name}`", f"model: {s.model}, cache_ttl: {s.cache_ttl}"]
+        warnings: list[str] = []
+        try:
+            sel = self._select(s)
+        except CorpusError as e:
+            return "\n".join(out + [f"error: {e}"])
+        nbytes = sum(len(t.encode()) for t in sel.files.values())
+        snaps = store.snapshots(self._cdir(s))
+        ledgers = {snap.id: snap.ledger() for snap in snaps}
+        measured = [lg.bytes_per_token for lg in ledgers.values() if lg.bytes_per_token]
+        ratio = measured[-1] if measured else store.DEFAULT_BYTES_PER_TOKEN
+        est = _tokens(nbytes, ratio)
+        out.append(f"files: {len(sel.files)}, about {est:,} tokens ({ratio:.2f} bytes per token)")
+        if sel.skipped:
+            out.append("skipped (not UTF-8): " + ", ".join(sel.skipped))
+        if est > s.max_input_tokens:
+            warnings.append(f"the corpus is over max_input_tokens ({s.max_input_tokens:,}); questions will fail")
+        elif est > s.long_prompt_tokens:
+            warnings.append(f"the corpus is over long_prompt_tokens ({s.long_prompt_tokens:,})")
+
+        choice = self.choose(s, sel)
+        if choice.snapshot is None:
+            out.append(f"snapshot in use: none ({choice.reason}); the next question builds one")
+        else:
+            snap, lg = choice.snapshot, ledgers[choice.snapshot.id]
+            exp = lg.expires(s.cache_read_extends_ttl)
+            out.append(
+                f"snapshot in use: {snap.id}, age {_age(now - lg.created)}, cache predicted alive until "
+                f"{_utc(exp)} ({choice.reason})"
+            )
+            ov_tokens = _tokens(choice.overlay.size, lg.ratio())
+            pct = f"{s.overlay_max_percent}% = {lg.prefix_tokens() * s.overlay_max_percent // 100:,} tokens"
+            out.append(
+                f"overlay: about {ov_tokens:,} tokens ({len(choice.overlay.diffs)} diffs, {len(choice.overlay.whole)} "
+                f"whole, {len(choice.overlay.new)} new, {len(choice.overlay.deleted)} deleted); "
+                f"limits: max_percent {pct if s.overlay_max_percent else 'off'}, "
+                f"max_tokens {f'{s.overlay_max_tokens:,}' if s.overlay_max_tokens else 'off'}"
+            )
+        last = max(ledgers.items(), key=lambda kv: kv[1].last_used or 0, default=None)
+        if last and last[1].requests:
+            lr = last[1].last_request
+            out.append(f"last request (snapshot {last[0]}): cached {lr['cached']:,}, written {lr['written']:,}")
+
+        totals = {k: sum(lg.tokens.get(k, 0) for lg in ledgers.values()) for k in store.TOKEN_KINDS}
+        requests = sum(lg.requests for lg in ledgers.values())
+        costs = [
+            provider.cost_usd(
+                provider.Usage(
+                    input=lg.tokens["uncached"] + lg.tokens["cached"] + lg.tokens["written"],
+                    cached=lg.tokens["cached"],
+                    written=lg.tokens["written"],
+                    written_30m=lg.tokens.get("written_30m", 0),
+                    written_12h=lg.tokens.get("written_12h", 0),
+                    output=lg.tokens["output"],
+                ),
+                provider.prices_for(snap.model, s.prices),
+                lg.ttl,
+            )
+            for snap, lg in ((snap, ledgers[snap.id]) for snap in snaps)
+        ]
+        cost = "unknown (no prices for the model; tokens only)" if None in costs else f"${sum(costs):.4f}"
+        out.append(
+            f"cumulative over {len(snaps)} local snapshots, {requests} requests: uncached {totals['uncached']:,}, "
+            f"cached {totals['cached']:,}, written {totals['written']:,}, output {totals['output']:,}; "
+            f"estimated cost {cost}"
+        )
+        out.append(
+            "cache prediction mismatches: predicted alive but nothing read "
+            f"{sum(lg.mismatch_alive_not_read for lg in ledgers.values())}, predicted expired but read "
+            f"{sum(lg.mismatch_dead_but_read for lg in ledgers.values())}"
+        )
+        out += [f"warning: {w}" for w in warnings]
+        return "\n".join(out)
+
+
+def _age(seconds: float) -> str:
+    minutes = int(seconds // 60)
+    return (
+        f"{minutes // 1440}d {minutes // 60 % 24}h {minutes % 60}m"
+        if minutes >= 1440
+        else f"{minutes // 60}h {minutes % 60}m"
+    )
+
+
+def _utc(ts: float | None) -> str:
+    return "never" if ts is None else datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%d %H:%M UTC")

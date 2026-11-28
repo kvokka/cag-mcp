@@ -1,0 +1,133 @@
+from pathlib import Path
+
+from cag_mcp import store
+from cag_mcp.engine import Engine
+
+from .conftest import PROJECT_TOML, commit, git, write
+
+H = 3600
+
+
+def corpus_dir(engine: Engine) -> Path:
+    s = engine._config().corpora["default"]
+    return store.corpus_dir(s.state_dir, engine.project_root, "default")
+
+
+def choose(engine: Engine):
+    s = engine._config().corpora["default"]
+    return engine.choose(s, engine._select(s))
+
+
+def test_unchanged_checkout_reuses_the_live_snapshot(engine, fake):
+    engine.ask("How do I install?")
+    first = choose(engine)
+    assert first.snapshot is not None and first.overlay.empty
+    engine.ask("Who approves a hotfix?")
+    assert len(store.snapshots(corpus_dir(engine))) == 1
+    assert fake.calls[1]["input"][0] == fake.calls[0]["input"][0] and len(fake.calls[1]["input"]) == 2
+
+
+def test_small_edit_uses_an_overlay_on_the_live_snapshot(engine, project, fake):
+    write(project, {".cag-mcp.toml": "[overlay]\nmax_percent = 50\n" + PROJECT_TOML})
+    engine.ask("How do I install?")
+    filler = (project / "docs/filler.md").read_text()
+    write(project, {"docs/filler.md": filler.replace("Filler line 40 keeps", "Filler line 40 now tells about zebras,")})
+    choice = choose(engine)
+    assert choice.snapshot is not None and choice.overlay.diffs == ["docs/filler.md"]
+    reply = engine.ask("Which line tells about zebras?")
+    assert len(store.snapshots(corpus_dir(engine))) == 1
+    assert "+Filler line 40 now tells about zebras" in fake.calls[-1]["input"][1]["content"]
+    assert "docs/filler.md:41-41" in reply  # resolved in the current file, not in the snapshot
+
+
+def test_smallest_overlay_wins_among_live_snapshots(engine, project):
+    base = (project / "docs/release.md").read_text()
+    engine.ask("q one")
+    snap_a = choose(engine).snapshot.id
+    write(project, {"docs/big.md": "".join(f"New fact number {i} about the release.\n" for i in range(60))})
+    commit(project, "add big")
+    engine.rebuild()
+    engine.ask("q two")  # writes the cache of snapshot B
+    snap_b = choose(engine).snapshot.id
+    assert snap_a != snap_b and len(store.snapshots(corpus_dir(engine))) == 2
+
+    write(project, {"docs/release.md": base + "One more line.\n"})  # B plus a small edit
+    choice = choose(engine)
+    assert (choice.snapshot.id, choice.overlay.diffs + choice.overlay.whole) == (snap_b, ["docs/release.md"])
+
+    (project / "docs/big.md").unlink()
+    write(project, {"docs/release.md": base})  # back to exactly A (big.md is tracked but gone from disk)
+    choice = choose(engine)
+    assert choice.snapshot.id == snap_a and choice.overlay.empty
+
+
+def test_dead_cache_gives_a_fresh_snapshot(engine, project, clock, fake):
+    engine.ask("q")
+    old = choose(engine).snapshot.id
+    write(project, {"docs/install.md": "# Install\n\nUse pipx.\n"})
+    clock.advance(12 * H + 1)
+    choice = choose(engine)
+    assert choice.snapshot is None and "no snapshot with a live cache" in choice.reason
+    engine.ask("How do I install?")
+    assert len(fake.calls[-1]["input"]) == 2  # no overlay on a fresh snapshot
+    new = choose(engine).snapshot.id
+    assert new != old and len(store.snapshots(corpus_dir(engine))) == 2
+
+
+def test_overlay_over_max_percent_gives_a_new_snapshot(engine, project, fake):
+    engine.ask("q")
+    write(project, {"docs/new.md": "".join(f"Another long line of new documentation {i}.\n" for i in range(40))})
+    commit(project, "add new.md")
+    choice = choose(engine)
+    assert choice.snapshot is None and "overlay.max_percent" in choice.reason
+    engine.ask("q")
+    assert len(fake.calls[-1]["input"]) == 2 and len(store.snapshots(corpus_dir(engine))) == 2
+
+
+def test_overlay_over_max_tokens_gives_a_new_snapshot(engine, project):
+    write(project, {".cag-mcp.toml": "[overlay]\nmax_percent = 0\nmax_tokens = 20\n" + PROJECT_TOML})
+    engine.ask("q")
+    write(project, {"docs/install.md": "# Install\n\nRun `make setup` to install the tool, then reboot twice.\n"})
+    choice = choose(engine)
+    assert choice.snapshot is None and "overlay.max_tokens" in choice.reason
+
+    write(project, {".cag-mcp.toml": "[overlay]\nmax_percent = 0\nmax_tokens = 0\n" + PROJECT_TOML})
+    assert choose(engine).snapshot is not None  # both limits disabled
+
+
+def test_overlay_disabled_rebuilds_on_any_change(engine, project):
+    write(project, {".cag-mcp.toml": "[overlay]\nenabled = false\n" + PROJECT_TOML})
+    engine.ask("q")
+    assert choose(engine).snapshot is not None
+    write(project, {"docs/install.md": "changed\n"})
+    choice = choose(engine)
+    assert choice.snapshot is None and "disabled" in choice.reason
+
+
+def test_worktrees_share_a_repo_id_and_snapshots(engine, project, env, fake, clock, tmp_path):
+    wt = tmp_path / "wt"
+    git(project, "worktree", "add", "-q", "-b", "feature", str(wt))
+    assert store.repo_id(wt) == store.repo_id(project)
+    engine.ask("How do I install?")
+    other = Engine(wt, env=env, client_factory=lambda s: fake, clock=clock)
+    other.ask("How do I install?")
+    assert len(store.snapshots(corpus_dir(engine))) == 1
+    assert store.snapshots(corpus_dir(engine))[0].ledger().tokens["cached"] > 0
+
+
+def test_base_branch_moving_does_not_rebuild(engine, project):
+    engine.ask("q")
+    write(project, {"docs/release.md": "# Release\n\nA hotfix is approved by two maintainers.\nTags follow semver.\n"})
+    commit(project, "move base")
+    assert choose(engine).snapshot is not None
+    assert len(store.snapshots(corpus_dir(engine))) == 1
+
+
+def test_unused_snapshots_are_removed_after_seven_days(engine, project, clock):
+    engine.ask("q")
+    old = choose(engine).snapshot.id
+    clock.advance(8 * 24 * H)
+    write(project, {"docs/install.md": "new\n"})
+    engine.ask("q")
+    ids = [s.id for s in store.snapshots(corpus_dir(engine))]
+    assert old not in ids and len(ids) == 1

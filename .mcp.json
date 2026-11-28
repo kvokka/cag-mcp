@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "cag-mcp": {
+      "command": "uv",
+      "args": ["run", "--quiet", "--frozen", "--project", "${CLAUDE_PLUGIN_ROOT}", "cag-mcp"]
+    }
+  }
+}

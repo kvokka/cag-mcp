@@ -131,6 +131,7 @@ def test_an_edited_levels_metrics_count_only_its_measured_rows(tmp_path: Path):
     report = bench.write_report(tmp_path, tmp_path / "corpus", [], rows, ["cag:gpt-6-luna"], True).read_text()
     assert level_rows(report, 5)[0] == "| 5 | 5 | 2 | 0 | 1/2 | 100% | 100% | 100% |"
     assert level_rows(report, 0)[0].endswith("| base | 100% | 100% | 100% |")
+    assert "| verified citations (mean of per-answer ratios) |" in report
 
 
 def test_a_failed_level_0_or_a_drifting_row_is_not_a_measured_overlay():
@@ -175,7 +176,7 @@ def test_edits_and_padding_stay_inside_the_selected_copy(tmp_path: Path):
     root = bench.copy_corpus(corpus, work, ["**/*.md"])
     assert not any(p.is_symlink() for p in root.rglob("*")) and not (root / "docs/link.md").exists()
     files = bench.select(root, ("**/*.md",), (), False).files
-    edit = {"id": "x", "old": "Widget requires Python 3.12 or newer.", "new": "changed"}
+    edit = {"id": "x", "old": "Widget requires Python 3.12 or newer.", "new": "changed", "anchor": "changed"}
     for bad in (str(outside), "../outside.md", "docs/../../outside.md", "docs/link.md", "linked/outside.md"):
         with pytest.raises(SystemExit, match="not a selected regular file"):
             bench.apply_edits(root, files, [edit | {"path": bad}], 5)
@@ -505,10 +506,11 @@ def test_failed_rows_do_not_look_fast_or_cheap():
     ok = {"system": "s", "original": {"file_hit": True, "line_overlap": True}, "seconds": 9.0, "cost_usd": 0.5}
     ok |= {"adjudicated": ok["original"], "tokens": {"uncached": 10}}
     failed = {"system": "s", "error": "boom", "original": {"file_hit": False, "line_overlap": False}}
-    failed |= {"adjudicated": failed["original"], "seconds": 0.0, "cost_usd": 0.0}
+    failed |= {"adjudicated": failed["original"], "seconds": 0.0}
     (t,) = bench.summary([ok, failed, failed], ["s"])
     assert t["errors"] == 2 and t["original_line_overlap"] == "33%"
     assert t["median_seconds"] == 9.0 and t["cost_usd"] == 0.5 and t["tokens"]["uncached"] == 10
+    assert t["cost_partial"]  # the failed rows' billing is unknown: 0.5 is a known subtotal
     (t,) = bench.summary([failed], ["s"])
     assert t["median_seconds"] is None and t["cost_usd"] is None
 
@@ -621,6 +623,7 @@ def test_a_failed_answer_keeps_the_embeddings_it_billed_and_stays_out_of_latency
     assert t["tokens"]["embedding"] == index + q1 + q2 and t["errors"] == 1
     assert t["cost_usd"] == pytest.approx(second["cost_usd"] + first["cost_usd"], abs=1e-6)
     assert t["median_seconds"] == second["seconds"]
+    assert t["cost_partial"]  # the failed generation's billing is unknown: the cost is a known subtotal
 
 
 def test_padding_keeps_a_multiline_fact_whole_and_a_citation_of_it_overlaps(tmp_path: Path):
@@ -649,4 +652,96 @@ def test_an_overlay_level_whose_expected_fact_is_missing_is_refused(tmp_path: Pa
     client = bench.BenchClient()
     with pytest.raises(SystemExit, match="is not in docs/install.md at the 5% level"):
         bench.run_overlay(tmp_path, FIXTURE / "corpus", ["**/*.md"], [edit], tmp_path, client, "")
-    assert len(client.calls) == 1  # level 0 only: the 5% level sent nothing
+    assert client.calls == []  # every level is checked before the first request
+
+
+def test_an_edit_whose_anchor_also_precedes_the_replaced_text_is_refused_before_any_request(tmp_path: Path):
+    corpus = tmp_path / "corpus"
+    (corpus / "docs").mkdir(parents=True)
+    filler = "".join(f"Filler line {i} of the limits page.\n" for i in range(60))
+    # lines 63-64 already say what the edit writes over line 125
+    text = "# Limits\n\n" + filler + "New limit.\nIt is 12.\n" + filler + "Old limit.\n"
+    (corpus / "docs/limits.md").write_text(text)
+    work = tmp_path / "work"
+    work.mkdir()
+    root = bench.copy_corpus(corpus, work, ["**/*.md"])
+    files = bench.select(root, ("**/*.md",), (), False).files
+    edit = {"id": "e", "path": "docs/limits.md", "old": "Old limit.", "new": "New limit.\nIt is 12."}
+    edit |= {"question": "What is the limit?", "anchor": "New limit. It is 12."}
+    assert bench.apply_edits(root, files, [edit], 0) == files  # level 0 scores `old`, which is unique
+    with pytest.raises(SystemExit, match="resolves to lines 63-64 of docs/limits.md, not to the edited lines 125-126"):
+        bench.apply_edits(root, files, [edit], 10)
+    client = bench.BenchClient()
+    with pytest.raises(SystemExit, match="not to the edited lines"):
+        bench.run_overlay(tmp_path / "w2", corpus, ["**/*.md"], [edit], tmp_path, client, "")
+    assert client.calls == []
+
+
+def test_results_go_outside_the_corpus_and_hold_only_one_runs_artifacts(tmp_path: Path):
+    corpus = tmp_path / "corpus"
+    shutil.copytree(FIXTURE / "corpus", corpus)
+    before = tree_hash(corpus)
+    argv = ["--corpus", str(corpus), "--questions", str(FIXTURE / "questions.jsonl"), "--dry-run"]
+    for inside in (corpus, corpus / "docs" / "results"):
+        with pytest.raises(SystemExit, match="inside the corpus"):
+            bench.main(argv + ["--out", str(inside)])
+    assert tree_hash(corpus) == before
+    out = tmp_path / "results"
+    assert bench.main(argv + ["--edits", str(FIXTURE / "edits.jsonl"), "--out", str(out)]) == 0
+    assert (out / "overlay.jsonl").is_file()
+    (out / "accuracy.png").write_bytes(b"a chart of the earlier run")
+    assert bench.main(argv + ["--out", str(out)]) == 0  # the same directory, without edits
+    report = (out / "REPORT.md").read_text()
+    assert not (out / "overlay.jsonl").exists() and "Overlay degradation" not in report
+    png = out / "accuracy.png"
+    assert ("accuracy.png" in report) == png.is_file()
+    assert not png.is_file() or png.read_bytes() != b"a chart of the earlier run"
+
+
+@pytest.mark.parametrize("system", ["cag:gpt-6-luna", "full-nocache:gpt-6-luna"])
+def test_a_billed_malformed_answer_keeps_its_usage_and_stays_out_of_latency(tmp_path: Path, system: str):
+    sys_ = _systems(tmp_path)
+    default, sent = sys_.client._answer, []
+
+    def malformed_once(request, texts):  # the first request is billed as usual but its answer is empty
+        sent.append(request)
+        return {} if len(sent) == 1 else default(request, texts)
+
+    sys_.client._answer = malformed_once
+
+    def no_judge(args, cwd, prompt):
+        raise bench.ClaudeError("no judge in this test")
+
+    q = {"id": "q", "type": "direct", "question": "Which Python version does Widget require?", "expected": []}
+    first, second = bench.run_questions(sys_, [system], [q, q | {"id": "q2"}], tmp_path, no_judge)
+    assert "no valid JSON" in first["error"] and "error" not in second and len(sent) == 2
+    assert first["billing_complete"] and first["cost_usd"] > 0
+    assert sum(first["tokens"][k] for k in ("uncached", "cached", "written")) > 0
+    (t,) = bench.summary([first, second], [system])
+    for k in ("uncached", "cached", "written", "output"):
+        assert t["tokens"][k] == first["tokens"][k] + second["tokens"][k]
+    assert t["cost_usd"] == pytest.approx(first["cost_usd"] + second["cost_usd"], abs=1e-6)
+    assert not t["cost_partial"] and t["median_seconds"] == second["seconds"]
+    report = bench.write_report(tmp_path, tmp_path, [first, second], [], [system], True).read_text()
+    assert f"| {t['cost_usd']:.4f} |" in report and "known subtotal |" not in report
+
+
+def test_an_answerability_only_correction_is_logged_and_counted_as_a_change(tmp_path: Path):
+    files = {"docs/k8s.md": "Intro.\nWidget ships a Kubernetes operator.\n"}
+    anchor = "Widget ships a Kubernetes operator."
+    cite = {"path": "docs/k8s.md", "quote": anchor, "verified": True, "start": 2, "end": 2}
+    answers = {"a": {"answer": "Yes.", "answered": True, "citations": [cite], "seconds": 1.0}}
+
+    def claude(args, cwd, prompt):
+        return bench._envelope({"correct": True, "reasoning": "the operator is documented"})
+
+    # the golden set already names the source, but says the question is unanswered
+    q = {"id": "q", "type": "unanswered", "question": "Kubernetes operator?"}
+    q["expected"] = [{"path": "docs/k8s.md", "anchor": anchor}]
+    (row,) = bench.run_questions(StubSystems(files, answers, tmp_path), ["a"], [q], tmp_path, claude)
+    assert row["original"]["file_hit"] is False and row["original"]["line_overlap"] is False
+    assert row["adjudicated"]["file_hit"] is True and row["adjudicated"]["line_overlap"] is True
+    (rec,) = bench.load_jsonl(tmp_path / "adjudication.jsonl")
+    assert rec["outcome"] == "changed" and rec["added"] == [] and rec["reasoning"] == "the operator is documented"
+    report = bench.write_report(tmp_path, tmp_path, [row], [], ["a"], True).read_text()
+    assert "1 accepted answers are logged with reasoning in adjudication.jsonl: 1 changed the golden set" in report

@@ -464,9 +464,12 @@ expected ones (both count only an answer: a reply with `answered` false scores n
 whatever it quotes, and on a question the golden set calls unanswered both mean a correct abstention), the time to answer (the summary gives the median over the successful rows), tokens by kind and the cost, priced per request (including the long-prompt rate
 above 272,000 input tokens). The naive baseline's cost includes its embeddings, priced at the rate of the
 `text-embedding-3-small` model page; the index is embedded once, within its first question, and kept only when every batch succeeded (after a failed batch the next question builds it again). A failed row counts as
-wrong and is left out of time; its tokens and cost are left out too, except the embeddings a naive-baseline row
-billed before it failed (the index it built is reused by the next question, so its cost stays in the comparison).
-A system with no successful row shows `tokens only` instead of a cost, so a broken system never looks fast or cheap. The grep agent's cost
+wrong and is left out of time; its tokens and cost count only what it is known to have billed: the usage of a
+request whose answer was unusable (a malformed or empty structured answer, on every OpenAI system) and the embeddings
+a naive-baseline row billed before it failed (the index it built is reused by the next question, so its cost stays in
+the comparison). When a failed request's billing is unknown (a connection error, a server error, a failed `claude -p`
+run), the cost is marked `known subtotal`; a provider refusal (4xx) counts as unbilled. A system with no known cost
+shows `tokens only`, so a broken system never looks fast or cheap. The grep agent's cost
 is the one `claude -p` reports. The benchmark has no spend guard of its own.
 
 Every mismatch goes to a judge (`claude -p` on Opus 5.5): a row with no overlap, or whose `answered` disagrees with
@@ -477,18 +480,20 @@ verified citations that resolve to lines of the corpus as expected sources; a qu
 unanswered becomes answerable only when such a citation exists. An accepted abstention turns a question the golden
 set called answerable into an unanswered one (its expected sources are kept). When the judge accepted both an answer
 and an abstention for one question, the original answerability stays and the verdicts that contradict it are
-declined. Every accepted answer is logged with its reasoning and its outcome (`changed`, `already` when the golden
-set already said so, or `declined` with the reason) in `adjudication.jsonl`; every row of every system is then
+declined. Every accepted answer is logged with its reasoning and its outcome (`changed` when it changed the
+answerability or added a source, `already` when the golden set already said so, or `declined` with the reason) in `adjudication.jsonl`; every row of every system is then
 scored again, so each metric is reported twice, against the original and the adjudicated golden set. The report
 gives the number of mismatches judged, of judge runs that gave no verdict (a failed judge corrects nothing) and of
 accepted answers by outcome.
 
 The overlay degradation run uses cag-mcp on `gpt-6-luna` with both overlay limits off. It applies the scripted
 edits plus whole-line rewrites until 0 / 5 / 10 / 25 / 50% of the selected bytes changed (the report shows the
-measured share), asks about the changed facts and reports accuracy and citation verification per level. Padding
-never touches the lines a scripted fact or its anchor occupies, also when the fact spans several lines, and before a
-level is asked every expected anchor (the `old` text at level 0, `anchor` above it) must resolve in that level's copy;
-otherwise the run stops with the edit's id. There is no
+measured share), asks about the changed facts and reports accuracy and citation verification per level (verified
+citations as the mean of the per-answer ratios). Each edit replaces the first occurrence of its `old` text, and the
+harness tracks the lines of that replacement: padding never touches them, also when the fact spans several lines.
+Every expected fact (the `old` text at level 0, `anchor` above it) must resolve, as a citation of it would, to the
+lines the edit replaced; when it is missing, or an earlier copy of the same text in the file comes first, the run
+stops with the edit's id. All levels are checked before the first request. There is no
 warm-up call: the snapshot and cache written by the measured questions (or by level 0's own questions) are the base,
 and every later level should answer from that snapshot with the edits in the overlay. The harness checks it: level 0
 must succeed on one snapshot that wrote or read the provider cache, and a later row counts as measured only when it
@@ -497,7 +502,9 @@ an edited level's file hit, lines overlap and verified citations from its measur
 none; `overlay.jsonl` keeps every row) and says plainly when the run could not measure cached overlays, for example when level 0 failed or the corpus is below the
 provider's cache minimum.
 
-Results go to `benchmarks/results/<UTC date>/`: `results.jsonl`, `adjudication.jsonl`, `overlay.jsonl`, a generated
+Results go to `benchmarks/results/<UTC date>/` or `--out`, which must lie outside the corpus (the harness refuses it
+before it writes anything). A run first deletes the files an earlier run left in that directory under the names
+below, so it never holds a mix of two runs: `results.jsonl`, `adjudication.jsonl`, `overlay.jsonl`, a generated
 `REPORT.md` (header: date and time in UTC, the commits of cag-mcp and of the corpus, model ids, versions of
 `openai`, `mcp`, Python, uv and Claude Code) and `accuracy.png` when matplotlib is installed (`--group charts`).
 

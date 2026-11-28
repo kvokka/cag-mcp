@@ -230,12 +230,17 @@ class Engine:
         if (est := _tokens(provider.request_bytes(request), snap.ledger().ratio())) > s.max_input_tokens:
             raise CorpusError(f"the request is about {est:,} tokens, over max_input_tokens ({s.max_input_tokens:,})")
         response = self._send(s, snap, request)
-        answer = provider.parse_answer(response)
         usage = provider.usage_of(response)
+        cost = provider.cost_usd(usage, provider.prices_for(s.model, s.prices), s.cache_ttl)
+        try:
+            answer = provider.parse_answer(response)
+        except ProviderError as e:
+            e.usage, e.cost_usd = usage, cost  # the request was billed although its answer is unusable
+            raise
         return answer | {
             "citations": citations.resolve(answer["citations"], lambda path: self._read_cited(path, sel)),
             "usage": usage,
-            "cost_usd": provider.cost_usd(usage, provider.prices_for(s.model, s.prices), s.cache_ttl),
+            "cost_usd": cost,
             "snapshot": snap.id,
             "overlay_bytes": choice.overlay.size,
         }

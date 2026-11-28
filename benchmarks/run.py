@@ -55,6 +55,7 @@ SYSTEMS = (
 LABELS = {"naive-vector:gpt-6-luna": "naive vector baseline (gpt-6-luna)"}
 OVERLAY_LEVELS = (0, 5, 10, 25, 50)
 QUESTION_TYPES = ("direct", "paraphrased", "multi", "unanswered")
+ARTIFACTS = ("REPORT.md", "results.jsonl", "adjudication.jsonl", "overlay.jsonl", "accuracy.png")  # one run's files
 # Never part of the measured corpus or its copy: Claude Code settings and hooks, and the file the harness generates.
 BENCH_EXCLUDE = ("**/.claude/**", ".cag-mcp.toml")
 CITE_PROMPT = (
@@ -203,7 +204,12 @@ class Systems:
         return result | {"seconds": round(time.monotonic() - started, 3)}
 
     def _cag(self, model: str, question: str) -> dict[str, Any]:
-        r = self.engine(model).answer(question)
+        try:
+            r = self.engine(model).answer(question)
+        except provider.ProviderError as e:
+            if hasattr(e, "usage"):  # billed, but the answer was unusable
+                e.incurred = {"tokens": _usage_dict(e.usage), "cost_usd": e.cost_usd, "billing_complete": True}
+            raise
         return {
             "answer": r["answer"],
             "answered": r["answered"],
@@ -222,14 +228,21 @@ class Systems:
             cache=False,
         )
         response = provider.create(self.client, request, self.key)
-        answer, usage = provider.parse_answer(response), provider.usage_of(response)
+        usage = provider.usage_of(response)
+        billed = {
+            "tokens": _usage_dict(usage) | (extra or {}),
+            "cost_usd": provider.cost_usd(usage, provider.prices_for(model), "30m"),  # priced per request
+        }
+        try:
+            answer = provider.parse_answer(response)
+        except provider.ProviderError as e:  # billed, but the answer was unusable
+            e.incurred = billed | {"billing_complete": True}
+            raise
         return {
             "answer": answer["answer"],
             "answered": answer["answered"],
             "citations": citations.resolve(answer["citations"], self.files.get),
-            "tokens": _usage_dict(usage) | (extra or {}),
-            "cost_usd": provider.cost_usd(usage, provider.prices_for(model), "30m"),  # priced per request
-        }
+        } | billed
 
     def _full_nocache(self, model: str, question: str) -> dict[str, Any]:
         return self._answer_with(model, render_prefix(self.files)[0].decode(), question)
@@ -259,9 +272,15 @@ class Systems:
             )
             result = self._answer_with(model, prefix, question, {"embedding": embed_tokens})
         except Exception as e:  # the index outlives a failure: its row keeps the embeddings billed so far
-            if embed_tokens:
+            gen = getattr(e, "incurred", None)  # the generation's own usage, when it was billed
+            if gen or embed_tokens:
+                gen = gen or {"tokens": {}, "cost_usd": 0.0}
                 cost = provider.embedding_cost_usd(embed_tokens)
-                e.incurred = {"tokens": {"embedding": embed_tokens}, "cost_usd": cost, "embedding_cost_usd": cost}
+                e.incurred = gen | {
+                    "tokens": gen["tokens"] | {"embedding": embed_tokens},
+                    "cost_usd": None if None in (gen["cost_usd"], cost) else gen["cost_usd"] + cost,
+                    "embedding_cost_usd": cost,
+                }
             raise
         embed_cost = provider.embedding_cost_usd(embed_tokens)
         cost = None if None in (result["cost_usd"], embed_cost) else result["cost_usd"] + embed_cost
@@ -473,11 +492,12 @@ def adjudicate(
                     "to lines of the corpus, so there is no source to add",
                 }
             else:
-                if gold["type"] == "unanswered":
+                retyped = gold["type"] == "unanswered"  # a change of answerability alone is a correction too
+                if retyped:
                     gold["type"] = "answered-by-adjudication"
                     rec["note"] = "the golden set said unanswered; the judge accepted the answer"
                 gold["expected"] += added
-                rec |= {"outcome": "changed" if added else "already", "added": added}
+                rec |= {"outcome": "changed" if added or retyped else "already", "added": added}
         records.append(rec)
     return records
 
@@ -500,6 +520,8 @@ def run_questions(sys_: Systems, systems: list[str], questions: list[dict], out:
                 except Exception as e:  # one failing system or question must not end the run
                     result = {"error": provider.redact(str(e), sys_.key), "citations": []}
                     result |= getattr(e, "incurred", {})  # usage billed before the failure
+                    # complete when the failed request's usage is known or the provider refused it unbilled
+                    result["billing_complete"] = bool(result.get("billing_complete") or getattr(e, "unbilled", False))
                 exp = expected_ranges(q, sys_.files)
                 row = {"system": system, "label": LABELS.get(system, system), "question": q["id"], "type": q["type"]}
                 row |= result | {"original": score(q, result, exp)}
@@ -556,23 +578,37 @@ def apply_edits(root: Path, files: dict[str, str], edits: list[dict], level: int
     """Apply the fact edits, then rewrite whole lines until about `level`% of the selected bytes changed.
 
     `files` are the selected files of the copy at `root`; only those are written. Returns the new contents.
+    Each edit's expected fact (`old` at level 0, `anchor` above) must resolve to the very text the edit replaced, or
+    else the level is refused: a quote of an earlier copy of the same text would be scored as the edited fact.
     """
     new = dict(files)
-    if level == 0:
-        return new
+    spans: dict[str, tuple[str, int, int]] = {}  # edit id -> (path, start, end) offsets of the text it put there
     for e in edits:
         _selected_path(root, files, e["path"], f"edit {e['id']}")
-        if e["old"] not in new[e["path"]]:
-            raise SystemExit(f"edit {e['id']}: `old` text not found in {e['path']}")
-        new[e["path"]] = new[e["path"]].replace(e["old"], e["new"], 1)
+        path, text = e["path"], new[e["path"]]
+        at = text.find(e["old"])
+        if at < 0:
+            raise SystemExit(f"edit {e['id']}: `old` text not found in {path}")
+        fact = e["new"] if level else e["old"]
+        delta = len(fact) - len(e["old"])
+        for k, (p, s, end) in spans.items():
+            if p != path or end <= at:
+                continue
+            if s < at + len(e["old"]):
+                raise SystemExit(f"edit {e['id']}: its `old` text overlaps the text of edit {k}")
+            spans[k] = (p, s + delta, end + delta)
+        new[path] = text[:at] + fact + text[at + len(e["old"]) :]
+        spans[e["id"]] = (path, at, at + len(fact))
+    lines_of = {  # 1-based line range of each edited text; padding never adds or removes lines
+        k: (p, new[p].count("\n", 0, s) + 1, new[p].count("\n", 0, max(s, end - 1)) + 1)
+        for k, (p, s, end) in spans.items()
+    }
     target = sum(len(t.encode()) for t in files.values()) * level / 100
     changed = changed_bytes(files, new)
-    protected: dict[str, set[int]] = {}  # 1-based lines of every edited fact and its anchor, which stay as they are
-    for e in edits:
-        for fact in (e["new"], e.get("anchor", "")):
-            if span := citations.locate(new[e["path"]], fact):
-                protected.setdefault(e["path"], set()).update(range(span[0], span[1] + 1))
-    for rel in sorted(new):
+    protected: dict[str, set[int]] = {}  # the lines of every edited fact stay as they are
+    for p, first, last in lines_of.values():
+        protected.setdefault(p, set()).update(range(first, last + 1))
+    for rel in sorted(new) if level else ():
         lines = new[rel].splitlines(keepends=True)
         for i, line in enumerate(lines):
             if changed >= target:
@@ -581,6 +617,17 @@ def apply_edits(root: Path, files: dict[str, str], edits: list[dict], level: int
                 lines[i] = line[:-1] + " (revised)\n" if line.endswith("\n") else line + " (revised)"
                 changed += len(lines[i].encode())
         new[rel] = "".join(lines)
+    for e in edits:  # the level is scored against each expected fact, located as citations are
+        p, first, last = lines_of[e["id"]]
+        anchor = e["anchor"] if level else e["old"]
+        found = citations.locate(new[p], anchor)
+        if not found:
+            raise SystemExit(f"edit {e['id']}: `{anchor}` is not in {p} at the {level}% level")
+        if not first <= found[0] <= found[1] <= last:
+            raise SystemExit(
+                f"edit {e['id']}: `{anchor}` resolves to lines {found[0]}-{found[1]} of {p}, not to the edited "
+                f"lines {first}-{last}, at the {level}% level"
+            )
     for rel, text in new.items():
         if text != files[rel]:
             _selected_path(root, files, rel, "padding").write_bytes(text.encode())
@@ -597,6 +644,11 @@ def run_overlay(
     unchanged copy) are the base, and the ledger knows them. Every later level should answer from that snapshot with
     the edits in the overlay; check_overlay records each row that does not. There is no warm-up call.
     """
+    with tempfile.TemporaryDirectory() as scratch:  # every level's edits are checked before any request is sent
+        root = copy_corpus(corpus, Path(scratch), include)
+        selected = select(root, tuple(include), BENCH_EXCLUDE, respect_gitignore=False).files
+        for level in OVERLAY_LEVELS:
+            apply_edits(root, selected, edits, level)
     rows = []
     for level in OVERLAY_LEVELS:
         if (work / "corpus").exists():
@@ -605,10 +657,6 @@ def run_overlay(
         sys_ = Systems(work, root, include, client, None, key)
         eng = sys_.engine(ANSWER_MODELS[0], extra_toml="[overlay]\nmax_percent = 0\nmax_tokens = 0\n")
         files = apply_edits(root, sys_.files, edits, level)
-        for e in edits:  # every level is scored against its expected fact: it must be in this level's copy
-            anchor = e["anchor"] if level else e["old"]
-            if not citations.locate(files.get(e["path"], ""), anchor):
-                raise SystemExit(f"edit {e['id']}: `{anchor}` is not in {e['path']} at the {level}% level")
         changed = changed_bytes(sys_.files, files)
         total = sum(len(t.encode()) for t in sys_.files.values())
         for e in edits:
@@ -691,12 +739,14 @@ TOKEN_COLUMNS = ("uncached", "cached", "written", "output", "embedding")
 
 def summary(rows: list[dict], systems: list[str]) -> list[dict]:
     """Accuracy over every row (a failed row is wrong); time over the rows that succeeded; tokens and cost over the
-    rows that succeeded plus the usage a failed row billed before it failed (the naive baseline's embeddings)."""
+    rows that succeeded plus the usage a failed row is known to have billed (a malformed answer's request, the naive
+    baseline's embeddings). `cost_partial`: some failed row's billing is unknown, so the cost is a known subtotal."""
     out = []
     for system in systems:
         rs = [r for r in rows if r["system"] == system]
         ok = [r for r in rs if "error" not in r]
-        costs = [r.get("cost_usd") for r in ok] + [r["cost_usd"] for r in rs if "error" in r and "cost_usd" in r]
+        failed = [r for r in rs if "error" in r]
+        costs = [r.get("cost_usd") for r in ok] + [r["cost_usd"] for r in failed if "cost_usd" in r]
         out.append(
             {
                 "system": LABELS.get(system, system),
@@ -709,7 +759,8 @@ def summary(rows: list[dict], systems: list[str]) -> list[dict]:
                 },
                 "median_seconds": statistics.median(r["seconds"] for r in ok) if ok else None,
                 "tokens": {k: sum(r.get("tokens", {}).get(k, 0) for r in rs) for k in TOKEN_COLUMNS},
-                "cost_usd": None if not ok or None in costs else round(sum(costs), 6),
+                "cost_usd": None if not costs or None in costs else round(sum(costs), 6),
+                "cost_partial": any(not r.get("billing_complete") for r in failed),
             }
         )
     return out
@@ -759,9 +810,10 @@ def write_report(out: Path, corpus: Path, rows: list, overlay: list, systems: li
     text += (
         "## Accuracy and cost\n\nEvery metric twice: against the original golden set and the adjudicated one. "
         "A failed row counts as wrong; time covers only the rows that succeeded, tokens and cost the rows that "
-        "succeeded plus the embeddings a failed naive-baseline row billed before it failed (`tokens only` when nothing "
-        "succeeded or a price is unknown). The naive baseline's cost includes its embeddings: the index is embedded "
-        "once, within its first question, and counted there even when that question fails.\n\n"
+        "succeeded plus what a failed row is known to have billed: the usage of a request whose answer was unusable "
+        "and the embeddings of a naive-baseline row (`tokens only` when no cost is known or a price is unknown, `known "
+        "subtotal` when a failed request's billing is unknown). The naive baseline's cost includes its embeddings: the "
+        "index is embedded once, within its first question, and counted there even when that question fails.\n\n"
     )
     text += "| system | questions | errors | file hit (orig / adj) | lines overlap (orig / adj) | median s | "
     text += "uncached | cached | written | output | embedding | cost $ |\n"
@@ -769,6 +821,7 @@ def write_report(out: Path, corpus: Path, rows: list, overlay: list, systems: li
     for t in table:
         tok = t["tokens"]
         cost = "tokens only" if t["cost_usd"] is None else f"{t['cost_usd']:.4f}"
+        cost += " (known subtotal)" if t["cost_partial"] and t["cost_usd"] is not None else ""
         median = "n/a" if t["median_seconds"] is None else t["median_seconds"]
         text += (
             f"| {t['system']} | {t['questions']} | {t['errors']} "
@@ -802,7 +855,7 @@ def write_report(out: Path, corpus: Path, rows: list, overlay: list, systems: li
             text += "**This run could not measure cached overlays:** " + "; ".join(problems) + ".\n\n"
         text += (
             "| level % | changed % | questions | errors | from cached base + overlay | file hit | lines overlap "
-            "| verified citations |\n|---|---|---|---|---|---|---|---|\n"
+            "| verified citations (mean of per-answer ratios) |\n|---|---|---|---|---|---|---|---|\n"
         )
         for level in OVERLAY_LEVELS:
             rs = [r for r in overlay if r["level"] == level]
@@ -845,7 +898,11 @@ def main(argv: list[str] | None = None) -> int:
         url = os.environ.get("CAG_MCP_URL", "https://api.openai.com/v1")
         client, claude = provider.make_client("openai", key, url), real_claude
     out = args.out or HERE / "results" / datetime.now(UTC).strftime("%Y-%m-%d")
+    if out.resolve().is_relative_to(args.corpus.resolve()):  # the artifacts would become part of the corpus
+        raise SystemExit(f"--out {out} is inside the corpus {args.corpus}; choose a directory outside it")
     out.mkdir(parents=True, exist_ok=True)
+    for name in ARTIFACTS:  # a reused directory keeps nothing of an earlier run, e.g. its overlay.jsonl or chart
+        (out / name).unlink(missing_ok=True)
 
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)

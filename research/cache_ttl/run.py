@@ -12,7 +12,8 @@ requests; copies whose records a crash lost count at the guard's worst-case esti
 crash is moved to records.torn before anything is appended. Each record carries its planned and actual UTC time
 and the hours since the actual write of the entry it reads. REPORT.md is regenerated from the records.
 `--max-usd` stops before the worst-case estimate of the next request (input, tail, output cap, parallel copies,
-price tier) would exceed it, in --smoke too; a model without known prices is refused.
+price tier) would exceed it, in --smoke too; a model without known prices is refused. Each request is one transport
+attempt (no SDK retries); a failure that may have reached the provider, such as a timeout, is charged at its estimate.
 """
 
 from __future__ import annotations
@@ -259,6 +260,7 @@ class Runner:
             raise ValueError(f"no known prices for model `{self.model}`: the --max-usd guard cannot estimate spend")
         self.prices = prices
         self.spent = 0.0
+        self._lock = threading.Lock()  # the parallel copies of S7 add to `spent` at once
 
     @property
     def state_path(self) -> Path:
@@ -339,15 +341,24 @@ class Runner:
         req["max_output_tokens"] = MAX_OUTPUT_TOKENS
         return req
 
-    def call(self, req: dict[str, Any]) -> dict[str, Any]:
+    def call(self, req: dict[str, Any], estimate: float) -> dict[str, Any]:
+        """One request (one transport attempt: the live client has no automatic retries). A failure that may have
+        reached the provider, such as a timeout, is charged at `estimate`, the guard's worst case for this copy;
+        only a refusal with a 4xx status is taken as unbilled."""
         started = time.monotonic()
         try:
             response = provider.create(self.client, req, self.api_key)
         except provider.ProviderError as e:
-            return {"error": str(e), "seconds": round(time.monotonic() - started, 3)}
+            out: dict[str, Any] = {"error": str(e), "seconds": round(time.monotonic() - started, 3)}
+            if not e.unbilled:
+                with self._lock:
+                    self.spent += estimate
+                out |= {"cost_usd": estimate, "cost_estimated": True}
+            return out
         u = provider.usage_of(response)
         cost = provider.cost_usd(u, self.prices, req["prompt_cache_options"].get("ttl", "30m"))
-        self.spent += cost
+        with self._lock:
+            self.spent += cost
         return {
             "usage": {k: getattr(u, k) for k in ("input", "cached", "written", "written_30m", "written_12h", "output")},
             "uncached": u.uncached,
@@ -392,8 +403,8 @@ class Runner:
             if step["action"] == "parallel":
                 results: list[dict[str, Any]] = [{}] * step["n"]
 
-                def one(i: int, results: list = results, req: dict = req) -> None:
-                    results[i] = self.call(req)
+                def one(i: int, results: list = results, req: dict = req, each: float = estimate / step["n"]) -> None:
+                    results[i] = self.call(req, each)
 
                 threads = [threading.Thread(target=one, args=(i,)) for i in range(step["n"])]
                 for t in threads:
@@ -401,7 +412,7 @@ class Runner:
                 for t in threads:
                     t.join()
             else:
-                results = [self.call(req)]
+                results = [self.call(req, estimate)]
             write_ts = _write_time(records, step, actual)
             new = [
                 {
@@ -490,41 +501,67 @@ def _lifetime(reads: list[dict[str, Any]], ttl: str, label: str) -> list[str]:
     return out
 
 
-def _controls(records: list[dict[str, Any]], tokens: int, ttl: str = "12h") -> list[dict[str, Any]]:
-    """S1 reads of the same size past the minimum TTL, without a read in between: the control for extension."""
-    return [
-        r
-        for r in _rows(records, scenario="S1", action="read", prefix_tokens=tokens)
-        if r["hours_after_write"] >= _ttl_hours(ttl)
-    ]
+def _planned_h(r: dict[str, Any]) -> float:
+    """The planned hour of a record's step, from its id `probe@<hours>h:action:n`."""
+    return float(r["step"].split("@", 1)[1].split("h:", 1)[0])
 
 
-def _extension(what: str, earlier: list[dict], late: list[dict], controls: list[dict]) -> str | None:
-    """Whether an earlier read kept an entry past the minimum TTL, attributed only with the earlier hit observed
-    and S1 controls of the same size that missed past the minimum."""
-    if not late:
+def _of_original_write(reads: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The reads (in journal order) that observe the entry's original write: up to and including the first read that
+    billed a write, since every later read sees that rewrite instead."""
+    out = []
+    for r in reads:
+        out.append(r)
+        if r["usage"]["written"]:
+            break
+    return out
+
+
+def _extension(what: str, reads: list[dict[str, Any]], earlier: list[dict], controls: list[dict]) -> str | None:
+    """Whether the earlier read (planned at 11 h) kept an entry alive past the minimum TTL.
+
+    `reads` are the later reads of the entry, `controls` the no-read reads of entries of the same size and breakpoint
+    topology. Extension is stated only for a late hit at age A with a control that missed at an age between the
+    minimum TTL and A, and no control that hit at A or later: an entry that simply lives longer than the minimum
+    would give the late hit too.
+    """
+    ttl = _ttl_hours("12h")
+    if not any(r["hours_after_write"] >= ttl for r in reads):
         return None
     if not any(r["usage"]["cached"] for r in earlier):
         return (
             f"The earlier {what} did not hit (or did not run): this run cannot tell whether a read extends the entry."
         )
-    if not any(r["usage"]["cached"] for r in late):
+    late = [r for r in _of_original_write(reads) if r["hours_after_write"] >= ttl]
+    hits = [r for r in late if r["usage"]["cached"]]
+    if late and not hits:
         return f"The {what} did not keep the entry past the minimum TTL: keep `cache_read_extends_ttl = false`."
-    if not controls:
+    control_hits = [c for c in controls if c["usage"]["cached"]]
+    control_misses = [c for c in controls if not c["usage"]["cached"]]
+    seen = (
+        f"late reads of the original write hit at {_hours(hits)}; controls without a read in between hit at "
+        f"{_hours(control_hits)} and missed at {_hours(control_misses)}"
+    )
+    supported = [
+        h
+        for h in hits
+        if any(ttl <= c["hours_after_write"] <= h["hours_after_write"] for c in control_misses)
+        and not any(c["hours_after_write"] >= h["hours_after_write"] for c in control_hits)
+    ]
+    if supported:
         return (
-            "The entry was read past the minimum TTL, but no S1 control of the same size was observed past it: "
-            "insufficient data to attribute this to the earlier read."
+            f"After the {what} the entry hit at {_hours(supported)}, later than a control without a read in between "
+            f"that had already missed ({seen}): a read extends the entry, so `cache_read_extends_ttl = true` "
+            "predicts it and regular questions keep the cache alive without warm-up."
         )
-    if any(r["usage"]["cached"] for r in controls):
+    if hits and all(any(c["hours_after_write"] >= h["hours_after_write"] for c in control_hits) for h in hits):
         return (
-            f"The entry was read past the minimum TTL, but S1 also hit past it without a read in between "
-            f"({_hours([r for r in controls if r['usage']['cached']])}): this does not show that the {what} "
+            f"A control without a read in between lived as long ({seen}): this does not show that the {what} "
             "extended the entry."
         )
     return (
-        f"The entry was read past the minimum TTL after the {what}, while every S1 control without a read in between "
-        f"missed past it ({_hours(controls)}): a read extends the entry, so `cache_read_extends_ttl = true` predicts "
-        "it and regular questions keep the cache alive without warm-up."
+        f"Extension is inconclusive (insufficient data): {seen}. No control missed between the minimum TTL and the "
+        "age of a late hit, so a longer natural lifetime explains the hits as well."
     )
 
 
@@ -557,9 +594,14 @@ def _arms(records: list[dict[str, Any]], sid: str, all_records: list[dict[str, A
         out.append(f"B: short read at {short[0]['hours_after_write']:g} h after the write: {_hit(short[0])}.")
     for r in long:
         out.append(f"B: long read at {r['hours_after_write']:g} h: {_hit(r)}.")
-    late = [r for r in long if r["hours_after_write"] >= _ttl_hours(r["ttl"])]
-    tokens = long[0]["prefix_tokens"] if long else SHORT + LONG_EXTRA
-    if line := _extension("short read at 11 h", short, late, _controls(all_records, tokens)):
+    # Controls of the same breakpoint topology: the A arm's long reads, never read before.
+    controls = [
+        r
+        for r in _rows(all_records, scenario=sid, action="read")
+        if r["probe"].startswith(f"{sid}A-") and "+" in r["prefix_key"] and r["hours_after_write"] >= _ttl_hours("12h")
+    ]
+    earlier = [r for r in short if _planned_h(r) == 11]
+    if line := _extension("short read at 11 h", long, earlier, controls):
         out.append("B: " + line)
     return out
 
@@ -579,10 +621,16 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
     elif scenario == "S2":
         reads = [r for r in ok if r["action"] == "read"]
         out += [f"read at {r['hours_after_write']:g} h after the write: {_hit(r)}." for r in reads]
-        late = [r for r in reads if r["hours_after_write"] >= _ttl_hours("12h")]
-        earlier = [r for r in reads if r["hours_after_write"] < _ttl_hours("12h")]
+        earlier = [r for r in reads if _planned_h(r) == 11]
+        later = [r for r in reads if _planned_h(r) > 11]
         tokens = reads[0]["prefix_tokens"] if reads else 55_000
-        if line := _extension("read at 11 h", earlier, late, _controls(records, tokens)):
+        # Controls: S1 reads of the same size past the minimum TTL, the first read of their entry.
+        controls = [
+            r
+            for r in _rows(records, scenario="S1", action="read", prefix_tokens=tokens)
+            if r["hours_after_write"] >= _ttl_hours("12h")
+        ]
+        if line := _extension("read at 11 h", later, earlier, controls):
             out.append(line)
     elif scenario in ("S3", "S4"):
         out += _arms(rows, scenario, records)
@@ -629,6 +677,8 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
                     + (
                         "the prefix was not billed again as a write and the tail was billed as ordinary input."
                         if u["cached"] and not u["written"]
+                        else "nothing was read from or written to the cache."
+                        if not u["cached"] and not u["written"]
                         else "the prefix was billed again as a write."
                         if not u["cached"]
                         else "the prefix was read and something after it was written."
@@ -651,6 +701,9 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
                 "More than one write was billed: the server's cold-write lock is what prevents that cost."
                 if writes > 1
                 else "One write was billed: the provider itself serialized the cold start."
+                if writes == 1 and len(parallel) == len(sent)
+                else f"One write was billed, but {len(sent) - len(parallel)} of {len(sent)} copies failed: this does "
+                "not establish that the provider serializes a cold start."
                 if writes == 1
                 else "No successful parallel request billed a write."
             )
@@ -706,6 +759,7 @@ def write_report(run_dir: Path, state: dict[str, Any]) -> Path:
             u = r.get("usage", {})
             cost = f"{r['cost_usd']:.6f}" if r.get("cost_usd") is not None else "n/a"
             cost += " (long tier)" if r.get("tier") == "long" else ""
+            cost += " (estimate: failed, may be billed)" if r.get("cost_estimated") else ""
             text += (
                 f"| {r['probe']} | {r['action']} | {r['ttl']} | {r.get('breakpoints', '')} | {r['planned_utc']} | "
                 f"{r['actual_utc']} | {r['hours_after_write']:g} | {_hit(r)} | {u.get('input', '')} | "
@@ -730,8 +784,7 @@ def smoke(runner: Runner, run_id: str) -> dict[str, Any]:
 
     def step(name: str, probe: str, action: str) -> dict[str, Any]:
         req = runner.request(run_id, {"action": action, "ttl": "12h", "probe": probe, "prefix": [[probe, 2_000]]})
-        runner.guard(req, 1, f"smoke request `{name}`")
-        out["requests"][name] = runner.call(req)
+        out["requests"][name] = runner.call(req, runner.guard(req, 1, f"smoke request `{name}`"))
         return out["requests"][name]
 
     def u(r: dict[str, Any], key: str) -> int:
@@ -746,8 +799,7 @@ def smoke(runner: Runner, run_id: str) -> dict[str, Any]:
                 model=runner.model, prefix="Say OK.", tail=["OK?"], ttl="30m", effort=effort, structured=False
             )
             req["max_output_tokens"] = MAX_OUTPUT_TOKENS
-            runner.guard(req, 1, f"smoke effort probe `{effort}`")
-            if "error" not in runner.call(req):
+            if "error" not in runner.call(req, runner.guard(req, 1, f"smoke effort probe `{effort}`")):
                 accepted = effort
                 break
     except GuardStop as e:
@@ -800,7 +852,7 @@ def main(argv: list[str] | None = None) -> int:
         api_key = os.environ.get("CAG_MCP_API_KEY") or os.environ.get("OPENAI_API_KEY")
         url = os.environ.get("CAG_MCP_URL", "https://api.openai.com/v1")
         try:
-            client = provider.make_client("openai", api_key, url)
+            client = provider.make_client("openai", api_key, url, retries=0)  # one attempt per reserved request
         except provider.ProviderError as e:
             print(e, file=sys.stderr)
             return 1

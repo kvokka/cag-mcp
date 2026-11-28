@@ -56,7 +56,9 @@ ANSWER_SCHEMA: dict[str, Any] = {
 
 
 class ProviderError(Exception):
-    pass
+    def __init__(self, message: str = "", unbilled: bool = False):
+        super().__init__(message)
+        self.unbilled = unbilled  # the provider answered with a refusal (4xx): no sign the request was billed
 
 
 @dataclass(frozen=True)
@@ -77,14 +79,14 @@ def reasoning_effort(model: str, configured: str | None) -> str | None:
     return configured or LOWEST_REASONING_EFFORT.get(model)
 
 
-def make_client(provider: str, api_key: str | None, url: str) -> Any:
+def make_client(provider: str, api_key: str | None, url: str, retries: int = 2) -> Any:
     if provider == "fake":
         from cag_mcp.fake import FakeClient
 
         return FakeClient()
     if not api_key:
         raise ProviderError("no API key: set CAG_MCP_API_KEY or OPENAI_API_KEY, or api_key in the user config file")
-    return openai.OpenAI(api_key=api_key, base_url=url, max_retries=2)
+    return openai.OpenAI(api_key=api_key, base_url=url, max_retries=retries)
 
 
 def build_request(
@@ -155,7 +157,8 @@ def create(client: Any, request: dict[str, Any], api_key: str | None = None) -> 
     try:
         return client.responses.create(**request)
     except openai.APIStatusError as e:
-        raise ProviderError(redact(f"provider error {e.status_code}: {e.message}", api_key)) from None
+        message = redact(f"provider error {e.status_code}: {e.message}", api_key)
+        raise ProviderError(message, unbilled=e.status_code < 500) from None
     except openai.APIConnectionError as e:
         raise ProviderError(redact(f"cannot reach the provider: {e}", api_key)) from None
     except openai.OpenAIError as e:

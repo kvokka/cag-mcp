@@ -5,6 +5,8 @@ import json
 import sys
 from pathlib import Path
 
+import httpx2 as httpx
+import openai
 import pytest
 
 from cag_mcp import provider
@@ -204,7 +206,7 @@ def test_the_guard_counts_the_tail_the_output_cap_and_the_long_tier(tmp_path: Pa
     # Within the estimate, the recorded cost stays under it.
     r.max_usd = r.estimate(req)
     r.guard(req, 1, "step")
-    assert r.call(req)["cost_usd"] <= r.max_usd
+    assert r.call(req, r.estimate(req))["cost_usd"] <= r.max_usd
     # Above the long-prompt threshold the estimate uses the long tier.
     big = r.request("run", {"action": "read", "ttl": "12h", "probe": "q", "prefix": [["q", 300_000]]})
     tokens = -(-provider.request_bytes(big) // 3)
@@ -291,10 +293,20 @@ def test_an_invalid_spend_limit_is_refused(tmp_path: Path, capsys, limit: str):
     assert not (tmp_path / "x" / "records.jsonl").exists()
 
 
-def rec(probe: str, action: str, hours: float, cached: int = 0, written: int = 0, tokens: int = 55_000, **kw):
+def rec(
+    probe: str,
+    action: str,
+    hours: float,
+    cached: int = 0,
+    written: int = 0,
+    tokens: int = 55_000,
+    planned: float | None = None,
+    **kw,
+):
     scenario = probe.split("-")[0][:2]
     usage = {"input": tokens, "cached": cached, "written": written, "output": 1}
     return {
+        "step": f"{probe}@{hours if planned is None else planned:g}h:{action}:0",
         "probe": probe,
         "scenario": scenario,
         "action": action,
@@ -307,23 +319,59 @@ def rec(probe: str, action: str, hours: float, cached: int = 0, written: int = 0
     } | kw
 
 
-def test_extension_is_attributed_only_with_the_earlier_hit_and_observed_controls():
+def test_extension_is_attributed_only_against_a_control_that_missed_at_a_comparable_age():
     s2 = [rec("S2", "write", 0, written=1), rec("S2", "read", 11, cached=1), rec("S2", "read", 13, cached=1)]
     alone = " ".join(research.implications("S2", s2))
     assert "insufficient data" in alone and "a read extends" not in alone
-    missed = [rec("S1-55k-14h", "read", 14.02, written=1), rec("S1-5k-14h", "read", 14, cached=1, tokens=5_000)]
-    assert "a read extends the entry" in " ".join(research.implications("S2", s2, s2 + missed))
-    hit = [rec("S1-55k-14h", "read", 14, cached=1)]
+    # An entry that naturally lives 13.5 h gives the 11 h and 13 h hits and a 14 h control miss: inconclusive.
+    later_miss = [rec("S1-55k-14h", "read", 14.02, written=1), rec("S1-5k-12.5h", "read", 12.5, tokens=5_000)]
+    text = " ".join(research.implications("S2", s2, s2 + later_miss))
+    assert "inconclusive" in text and "a read extends" not in text
+    # A control of the same size that had already missed at 12.5 h supports the claim.
+    earlier_miss = [rec("S1-55k-12.5h", "read", 12.5, written=1)]
+    assert "a read extends the entry" in " ".join(research.implications("S2", s2, s2 + earlier_miss))
+    hit = [rec("S1-55k-12.5h", "read", 12.5, written=1), rec("S1-55k-14h", "read", 14, cached=1)]
     assert "does not show" in " ".join(research.implications("S2", s2, s2 + hit))
-    early_miss = [s2[0], rec("S2", "read", 11, written=1), rec("S2", "read", 13, cached=1)]
-    assert "cannot tell" in " ".join(research.implications("S2", early_miss, early_miss + missed))
-    # S4 B: the long entry hit at 13 h after a short read, with no S1 control.
+    # S4 B: the long entry hit at 13 h after a short read, with no A-arm control.
     s4b = [
         rec("S4B", "write", 0, written=1),
         rec("S4B", "read", 11, cached=1, tokens=5_000, prefix_key="S4B"),
         rec("S4B", "read", 13, cached=1, prefix_key="S4B+S4B+"),
     ]
     assert "insufficient data" in " ".join(research.implications("S4", s4b))
+    # Its controls are the A arm's long reads (same breakpoints), not S1.
+    a_arm = [rec("S4A-12.5h", "read", 12.5, written=1, prefix_key="S4A-12.5h+S4A-12.5h+")]
+    assert "a read extends the entry" in " ".join(research.implications("S4", s4b + a_arm))
+    assert "insufficient data" in " ".join(research.implications("S4", s4b, s4b + earlier_miss))
+
+
+def test_extension_uses_the_planned_11h_read_and_only_observations_of_the_original_write():
+    controls = [rec("S1-55k-12.5h", "read", 12.5, written=1)]
+    # The 11 h read missed and wrote again: the 13 h read (2 h after that rewrite) is no earlier read and the 23 h
+    # read (12 h after it) no late observation of the original write.
+    rewritten = [
+        rec("S2", "write", 0, written=1),
+        rec("S2", "read", 11, written=1),
+        rec("S2", "read", 2, cached=1, planned=13),
+        rec("S2", "read", 12, cached=1, planned=23),
+    ]
+    text = " ".join(research.implications("S2", rewritten, rewritten + controls))
+    assert "cannot tell" in text and "extends_ttl = true" not in text
+    # The 13 h read missed and wrote again; the 23 h hit sees that rewrite, not the original entry.
+    late_rewrite = [
+        rec("S2", "write", 0, written=1),
+        rec("S2", "read", 11, cached=1),
+        rec("S2", "read", 13, written=1),
+        rec("S2", "read", 12.5, cached=1, planned=23),
+    ]
+    text = " ".join(research.implications("S2", late_rewrite, late_rewrite + controls))
+    assert "did not keep the entry" in text and "a read extends" not in text
+
+
+def test_s6_without_cache_activity_reports_no_write():
+    s6 = [rec("S6", "write", 0, written=1), rec("S6", "tail", 0.5, uncached=55_000)]
+    line = next(line for line in research.implications("S6", s6) if line.startswith("tail"))
+    assert "nothing was read from or written to the cache" in line and "billed again" not in line
 
 
 def test_s5_pairs_by_planned_delay_despite_live_jitter():
@@ -342,3 +390,87 @@ def test_s7_reports_zero_successful_replicas_as_observed():
     assert not any("write was billed" in line for line in lines)
     none_written = [rec("S7", "parallel", 0, cached=1, replica=i) for i in range(5)]
     assert "No successful parallel request billed a write." in research.implications("S7", none_written)
+    one_write = [rec("S7", "parallel", 0, written=1, replica=0)] + [
+        rec("S7", "parallel", 0, error="timeout", replica=i) for i in range(1, 5)
+    ]
+    lines = research.implications("S7", one_write)
+    assert "1 of 1 successful parallel cold requests billed a write." in lines
+    assert any("4 of 5 copies failed" in line and "not establish" in line for line in lines)
+    assert not any("serialized the cold start" in line for line in lines)
+
+
+class Failing:
+    """A client whose every request fails with `error`, e.g. a timeout after the request may have arrived."""
+
+    def __init__(self, error: Exception):
+        self.error, self.calls, self.responses = error, [], self
+
+    def create(self, **request):
+        self.calls.append(request)
+        raise self.error
+
+
+REQUEST = httpx.Request("POST", "https://api.openai.com/v1/responses")
+TIMEOUT = openai.APITimeoutError(request=REQUEST)
+
+
+def failing_runner(run_dir: Path, error: Exception, clock=None):
+    clock = clock or research.VirtualClock(START)
+    client = Failing(error)
+    return research.Runner(run_dir, client, "gpt-6-luna", 10.0, clock, clock.sleep, dry_run=True), client
+
+
+def s2_estimate(r) -> float:
+    state = r.load_or_create({"S2"})
+    return r.estimate(r.request(state["run_id"], state["steps"][0]))
+
+
+def test_an_ambiguous_timeout_is_charged_at_the_estimate_and_stops_the_next_call(tmp_path: Path):
+    run_dir = tmp_path / "run"
+    r, client = failing_runner(run_dir, TIMEOUT)
+    est = s2_estimate(r)  # every S2 request has the same size
+    r.max_usd = 1.5 * est
+    assert r.run({"S2"}) == 2
+    assert len(client.calls) == 1
+    state = json.loads((run_dir / "schedule.json").read_text())
+    assert state["spent_usd"] == pytest.approx(est) and state["stopped"].startswith("--max-usd guard")
+    failed = records(run_dir)[0]
+    assert failed["error"] and failed["cost_usd"] == pytest.approx(est) and failed["cost_estimated"]
+    assert "(estimate: failed, may be billed)" in (run_dir / "REPORT.md").read_text()
+    # On resume the estimate stays in the reconciled spend: a healthy client still gets no request.
+    r2, fake = runner(run_dir, max_usd=1.5 * est, clock=research.VirtualClock(START + research.H))
+    assert r2.run({"S2"}) == 2 and fake.calls == []
+    assert json.loads((run_dir / "schedule.json").read_text())["spent_usd"] == pytest.approx(est)
+
+
+def test_a_refused_request_is_not_charged(tmp_path: Path):
+    refused = openai.BadRequestError("bad request", response=httpx.Response(400, request=REQUEST), body=None)
+    r, client = failing_runner(tmp_path / "run", refused)
+    r.max_usd = 1.5 * s2_estimate(r)
+    assert r.run({"S2"}) == 0 and len(client.calls) == 4
+    assert r.spent == 0 and not any(rec.get("cost_usd") for rec in records(tmp_path / "run"))
+
+
+def test_smoke_charges_an_ambiguous_timeout(tmp_path: Path):
+    r, client = failing_runner(tmp_path / "s", TIMEOUT)
+    est = r.estimate(
+        r.request("abcdef012345", {"action": "write", "ttl": "12h", "probe": "smoke", "prefix": [["smoke", 2_000]]})
+    )
+    r.max_usd = 1.5 * est
+    result = research.smoke(r, "abcdef012345")
+    assert result["stopped"].startswith("--max-usd guard") and len(client.calls) == 1
+    assert result["spent_usd"] == pytest.approx(est)
+
+
+def test_the_live_client_makes_one_transport_attempt(tmp_path: Path, monkeypatch):
+    assert provider.make_client("openai", "sk-test-key", "http://127.0.0.1:9", retries=0).max_retries == 0
+    seen = {}
+
+    def fake_make_client(name, key, url, retries=2):
+        seen["retries"] = retries
+        raise provider.ProviderError("stop here")
+
+    monkeypatch.setattr(provider, "make_client", fake_make_client)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key")
+    assert research.main(["--run-dir", str(tmp_path / "x"), "--scenarios", "S2"]) == 1
+    assert seen["retries"] == 0

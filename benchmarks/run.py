@@ -867,10 +867,17 @@ def check_overlay(rows: list[dict]) -> list[str]:
     of only part of the prefix is no answer from the base. The base is known only when a level-0 request read or wrote
     exactly that many tokens (cached plus written, `provider.whole_prefix`); the usage alone cannot show it, since the
     same counters come from a whole prefix or a shorter cached span, so otherwise the base is unknown. Usage above the
-    count contradicts it: at level 0 the base is then unknown, and a later row whose cached plus written tokens exceed
+    count contradicts it: at level 0 (a row whose own count failed is checked against the others' count, the same
+    snapshot rendering the same base) the base is then unknown, and a later row whose cached plus written tokens exceed
     it is not measured (its one breakpoint closes the base, so it can neither read nor write past it)."""
     level0 = [r for r in rows if r["level"] == 0]
     ok0 = [r for r in level0 if "error" not in r]
+    known = [r["base_tokens"] for r in ok0 if r.get("base_tokens") is not None]
+
+    def count(r: dict) -> int | None:
+        """A level-0 row's count, else (its count failed) the largest of the others: one snapshot, one rendered base."""
+        return r["base_tokens"] if r.get("base_tokens") is not None else max(known, default=None)
+
     problems = []
     if not level0 or len(ok0) < len(level0):
         problems.append("a level-0 request failed, so there is no measured base")
@@ -882,24 +889,19 @@ def check_overlay(rows: list[dict]) -> list[str]:
         problems.append(
             "level 0 neither wrote nor read the provider cache (is the corpus below the provider's cache minimum?)"
         )
-    elif ok0 and any(
-        r.get("base_tokens") is not None and r["tokens"]["cached"] + r["tokens"]["written"] > r["base_tokens"]
-        for r in ok0
-    ):
+    elif ok0 and any(count(r) is not None and r["tokens"]["cached"] + r["tokens"]["written"] > count(r) for r in ok0):
         problems.append(
             "a level-0 request read or wrote more tokens than the provider counts in it up to its cache breakpoint, "
             "which is at least the size of the base: the usage contradicts the count, so the size of the base is "
             "unknown"
         )
-    elif ok0 and not any(
-        provider.whole_prefix(r["tokens"]["cached"], r["tokens"]["written"], r.get("base_tokens")) for r in ok0
-    ):
+    elif ok0 and not any(provider.whole_prefix(r["tokens"]["cached"], r["tokens"]["written"], count(r)) for r in ok0):
         problems.append(
             "no level-0 request read or wrote as many tokens as the provider counts in it up to its cache breakpoint "
             "(or the count failed), so whether the whole base was cached is unknown"
         )
     base = None if problems or not ok0 else ok0[0]["snapshot"]
-    cover = max(r["base_tokens"] for r in ok0 if r.get("base_tokens") is not None) if base else 0
+    cover = max(known) if base else 0
     for r in rows:
         if r["level"] == 0:
             continue

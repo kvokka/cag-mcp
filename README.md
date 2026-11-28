@@ -616,7 +616,8 @@ answer from the base; a response without usage proves neither). The size of the 
 level-0 request itself cut after its cache breakpoint, with its answer schema and reasoning settings (`base_tokens` on
 each level-0 row, from `responses.input_tokens.count` as in the research rule above; the largest when they differ), and
 it counts only when some level-0 request read or wrote exactly that many tokens (cached plus written): the usage alone
-cannot tell a whole base from a shorter cached span. Usage above the count contradicts it: when a level-0 request
+cannot tell a whole base from a shorter cached span. A level-0 row whose own count failed is checked against the
+count of the others (one snapshot renders one base). Usage above the count contradicts it: when a level-0 request
 covered more than its count the base is unknown, and a later row whose cached plus written tokens exceed the
 base's count is not measured: its one cache breakpoint closes the base, so it can neither read nor write past it, and
 a row that read the whole base and wrote beside it contradicts the count as well. A measured row read exactly the

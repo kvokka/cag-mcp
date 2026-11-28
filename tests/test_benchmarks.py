@@ -1274,6 +1274,13 @@ def test_usage_above_the_count_of_the_base_measures_no_overlay(tmp_path: Path):
     rows.append({"level": 5} | ok | {"tokens": tokens | {"cached": 2_100}})
     assert bench.check_overlay(rows) == [] and [r["overlay_measured"] for r in rows[1:]] == [True, False]
     assert "more than the 2,000 the provider counts" in rows[2]["not_measured"]
+    # a level-0 row whose own count failed is checked against the other's count of the same base
+    for seen, contradicts in ((2_100, True), (2_000, False)):
+        rows = [{"level": 0, "base_tokens": 2_000} | ok | {"overlay_bytes": 0}, {"level": 5} | ok]
+        rows.insert(1, {"level": 0} | ok | {"overlay_bytes": 0, "tokens": tokens | {"cached": seen}})
+        problems = bench.check_overlay(rows)
+        assert bool(problems) is contradicts and rows[2]["overlay_measured"] is not contradicts
+        assert contradicts is False or "the usage contradicts the count" in problems[0]
 
 
 def test_an_edited_read_that_also_wrote_past_the_count_of_the_base_is_not_measured(tmp_path: Path):

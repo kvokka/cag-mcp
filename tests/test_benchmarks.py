@@ -1088,6 +1088,8 @@ def test_a_live_benchmark_request_is_one_transport_attempt(tmp_path: Path, monke
 ASIDE_EDIT = {"new": "Widget requires Python 3.13 or newer. See the index."}
 LONGER_EDIT = {"new": "Widget requires Python 3.13 or newer. Python 3.130 is not supported."}
 LINE = "Widget requires Python 3.13 or newer."
+# an aside naming a longer value beside the edit, and the edit's accepted form with its final period
+AVOID_EDIT = {"new": "Widget requires Python 3.13 or newer. Avoid Python 3.130.", "new_answers": ["Python 3.13."]}
 
 
 class ShortClient(bench.BenchClient):
@@ -1113,6 +1115,9 @@ class ShortClient(bench.BenchClient):
         ({}, "Widget requires Python 3.130 or newer", LINE, False, True),  # a longer value than the fact
         ({}, "Python 3.13 is optional. Widget requires Python 3.11", LINE, False, True),  # the fact named, rejected
         (LONGER_EDIT, "3.13", "Python 3.130 is not supported.", True, False),  # a quote of a longer value
+        # a quote that ends inside 3.130 in the file: it verifies, but its 3.13 is not a whole value there
+        (AVOID_EDIT, "Python 3.13.", "Avoid Python 3.13", True, False),
+        (AVOID_EDIT, "Python 3.13.", LINE, True, True),  # the control: the whole 3.13 of the anchor
     ],
     ids=[
         "shared-start",
@@ -1121,6 +1126,8 @@ class ShortClient(bench.BenchClient):
         "longer-value",
         "named-and-rejected",
         "longer-quote",
+        "quote-inside-a-longer-value",
+        "accepted-form-whole-quote",
     ],
 )
 def test_overlay_accuracy_scores_the_fact_the_question_asks_about(
@@ -1267,3 +1274,38 @@ def test_usage_above_the_count_of_the_base_measures_no_overlay(tmp_path: Path):
     rows.append({"level": 5} | ok | {"tokens": tokens | {"cached": 2_100}})
     assert bench.check_overlay(rows) == [] and [r["overlay_measured"] for r in rows[1:]] == [True, False]
     assert "more than the 2,000 the provider counts" in rows[2]["not_measured"]
+
+
+def test_an_edited_read_that_also_wrote_past_the_count_of_the_base_is_not_measured(tmp_path: Path):
+    # The base is 2,132 tokens and the provider counts 2,132: level 0 wrote and read exactly that. Every edited request
+    # read the whole 2,132 and wrote one more token, 2,133 in all: its one breakpoint closes the base, so that usage
+    # contradicts the count and measures nothing.
+    edits = bench.load_jsonl(FIXTURE / "edits.jsonl")
+
+    def over(client: bench.BenchClient) -> bench.BenchClient:
+        create = client.responses.create
+
+        def created(**req):
+            out = create(**req)
+            d = out.usage.input_tokens_details
+            if len(req["input"]) > 2 and d.cached_tokens:  # an edited request: base, overlay, question
+                d.cache_write_tokens = (d.cache_write_tokens or 0) + 1
+                d.cache_write_tokens_details.ttl_12h_tokens = (d.cache_write_tokens_details.ttl_12h_tokens or 0) + 1
+                out.usage.input_tokens += 1
+            return out
+
+        client.responses.create = created
+        return client
+
+    client = over(schema_client(0))
+    rows = bench.run_overlay(tmp_path / "w", FIXTURE / "corpus", ["**/*.md"], edits, tmp_path, client, "")
+    assert bench.check_overlay(rows) == []
+    later = [r for r in rows if r["level"]]
+    assert all(r["tokens"]["cached"] == 2_132 and r["tokens"]["written"] == 1 for r in later)
+    assert all("2,133 in all, more than the 2,132" in r["not_measured"] for r in later)
+    report = bench.write_report(tmp_path, FIXTURE / "corpus", [], rows, ["cag:gpt-6-luna"], True).read_text()
+    assert all(line.endswith("| 0/2 | n/a | n/a | n/a | n/a | n/a |") for line in level_rows(report, 5, 10, 25, 50))
+    assert "exactly the tokens the provider counts" in report and "at least the tokens" not in report
+    # the control: the same exact whole reads with no write beside them
+    rows = bench.run_overlay(tmp_path / "w2", FIXTURE / "corpus", ["**/*.md"], edits, tmp_path, schema_client(0), "")
+    assert all(r["overlay_measured"] for r in rows if r["level"])

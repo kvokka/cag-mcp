@@ -139,36 +139,52 @@ def _norm(text: str) -> str:
     return " ".join(text.split()).casefold()
 
 
+def _facts(text: str, fact: str) -> list[tuple[int, int]]:
+    """Where `fact` stands in `text` as a whole value, both normalized as `_norm` (spans in the normalized text): not
+    inside a longer word or number, so `3.13` is not in `3.130`, `13.13` or `3.13.1`."""
+    return [m.span() for m in re.finditer(rf"(?<![\w.]){re.escape(_norm(fact))}(?!\w|\.\w)", _norm(text))]
+
+
 def has_fact(text: str, fact: str) -> bool:
-    """Whether `text` holds `fact` as a whole value (both normalized as `_norm`): not inside a longer word or number,
-    so `3.13` is not in `3.130`, `13.13` or `3.13.1`."""
-    return re.search(rf"(?<![\w.]){re.escape(_norm(fact))}(?!\w|\.\w)", _norm(text)) is not None
+    """Whether `text` holds `fact` as a whole value (`_facts`)."""
+    return bool(_facts(text, fact))
+
+
+def _answer_form(text: str) -> str:
+    """A short answer as answers and their accepted forms are compared: normalized as `_norm`, surrounding quotes and a
+    final period stripped."""
+    return _norm(text).strip(" .\"'`")
 
 
 def states_fact(result: dict[str, Any], forms: list[str]) -> bool:
     """Whether an answer is the level's version of the fact the question asks about: the whole answer, normalized and
-    stripped of surrounding quotes and a final period, is one of `forms` (its fact, `old_fact` at level 0 and
-    `new_fact` above it, and the edit's other accepted forms of it). The question asks for that short answer; a
-    sentence that only mentions the fact (`3.13 is optional; it requires 3.11`), a longer value (`3.130`) or an answer
-    naming both versions is not it."""
-    answer = _norm(result.get("answer", "")).strip(" .\"'`")
-    return bool(result.get("answered")) and answer in {_norm(f) for f in forms}
+    stripped of surrounding quotes and a final period, is one of `forms`, normalized alike (`_answer_form`; its fact,
+    `old_fact` at level 0 and `new_fact` above it, and the edit's other accepted forms of it). The question asks for
+    that short answer; a sentence that only mentions the fact (`3.13 is optional; it requires 3.11`), a longer value
+    (`3.130`) or an answer naming both versions is not it."""
+    return bool(result.get("answered")) and _answer_form(result.get("answer", "")) in {_answer_form(f) for f in forms}
 
 
-def quotes_fact(result: dict[str, Any], expected: list[tuple[str, int | None, int | None]], fact: str) -> bool:
-    """Whether an answer cites the level's fact itself: a verified citation on the expected lines whose quote holds
-    the fact as a whole value (`has_fact`). A quote of other text on those lines (the start the two versions share,
-    an aside added beside the edit) or of a longer value verifies and overlaps them, but does not show the fact."""
-    return bool(result.get("answered")) and any(
-        c.get("verified")
-        and c["path"] == p
-        and s is not None
-        and c["start"] <= e
-        and s <= c["end"]
-        and has_fact(c["quote"], fact)
-        for c in result.get("citations", [])
-        for p, s, e in expected
-    )
+def quotes_fact(result: dict[str, Any], text: str, path: str, anchor: str, fact: str) -> bool:
+    """Whether an answer cites the level's fact itself: a verified citation of `path` whose quote, where it stands in
+    the file's `text`, spans an occurrence of `fact` that is a whole value in that text (`_facts`) and lies within the
+    expected `anchor` (its first occurrence, as `expected_ranges` finds it). The boundaries are checked in the file, not
+    in the quote alone: `Avoid Python 3.13` verifies against `Avoid Python 3.130.` but quotes the start of a longer
+    value. A quote of other text on the expected lines (the start the two versions share, an aside added beside the
+    edit) or of the fact elsewhere verifies, and may overlap those lines, but does not show the fact."""
+    body, mark = _norm(text), _norm(anchor)
+    at = body.find(mark)
+    if not result.get("answered") or at < 0 or not mark:
+        return False
+    facts = [(s, e) for s, e in _facts(text, fact) if at <= s and e <= at + len(mark)]
+    for c in result.get("citations", []):
+        quote = _norm(c["quote"]) if c.get("verified") and c["path"] == path else ""
+        i = body.find(quote) if quote else -1
+        while i >= 0:
+            if any(i <= s and e <= i + len(quote) for s, e in facts):
+                return True
+            i = body.find(quote, i + 1)
+    return False
 
 
 def _ratio(result: dict[str, Any]) -> float | None:
@@ -830,7 +846,10 @@ def run_overlay(
                 }
                 | _billing(r["usage"], r["cost_usd"])
                 | score(q, r, expected)
-                | {"states_fact": states_fact(r, [fact, *forms]), "quotes_fact": quotes_fact(r, expected, fact)}
+                | {
+                    "states_fact": states_fact(r, [fact, *forms]),
+                    "quotes_fact": quotes_fact(r, files[e["path"]], e["path"], q["expected"][0]["anchor"], fact),
+                }
             )
     check_overlay(rows)
     with (out / "overlay.jsonl").open("w") as f:
@@ -848,8 +867,8 @@ def check_overlay(rows: list[dict]) -> list[str]:
     of only part of the prefix is no answer from the base. The base is known only when a level-0 request read or wrote
     exactly that many tokens (cached plus written, `provider.whole_prefix`); the usage alone cannot show it, since the
     same counters come from a whole prefix or a shorter cached span, so otherwise the base is unknown. Usage above the
-    count contradicts it: at level 0 the base is then unknown, and a later row that read more is not measured.
-    """
+    count contradicts it: at level 0 the base is then unknown, and a later row whose cached plus written tokens exceed
+    it is not measured (its one breakpoint closes the base, so it can neither read nor write past it)."""
     level0 = [r for r in rows if r["level"] == 0]
     ok0 = [r for r in level0 if "error" not in r]
     problems = []
@@ -898,10 +917,12 @@ def check_overlay(rows: list[dict]) -> list[str]:
                 why.append("the response carried no usage, so its cache read is unknown")
             elif not r["tokens"]["cached"]:
                 why.append("nothing was read from the provider cache")
-            elif r["tokens"]["cached"] > cover:
+            elif (seen := r["tokens"]["cached"] + r["tokens"]["written"]) > cover:
+                # the request's one breakpoint closes the base, so nothing past it is read from or written to the cache
                 why.append(
-                    f"it read {r['tokens']['cached']:,} cached tokens, more than the {cover:,} the provider counts "
-                    "up to the base's cache breakpoint: the usage contradicts the count, so what it read is unknown"
+                    f"it read {r['tokens']['cached']:,} cached tokens and wrote {r['tokens']['written']:,}, "
+                    f"{seen:,} in all, more than the {cover:,} the provider counts up to the base's cache breakpoint: "
+                    "the usage contradicts the count, so what it read is unknown"
                 )
             elif r["tokens"]["cached"] < cover:
                 why.append(
@@ -1039,9 +1060,10 @@ def write_report(out: Path, corpus: Path, rows: list, overlay: list, systems: li
         text += (
             "## Overlay degradation (cag-mcp on gpt-6-luna)\n\nChanged % is measured on the selected files of the "
             "copy. Level 0 is the base; a later row counts as measured from the cached base when it answered from the "
-            "level-0 snapshot, sent an overlay and read the whole cached base: at least the tokens the provider "
+            "level-0 snapshot, sent an overlay and read the whole cached base: exactly the tokens the provider "
             "counts in a level-0 request up to its cache breakpoint (answer schema and reasoning settings included), "
-            "a size known only when a level-0 request read or wrote that many (cached plus written). Every metric of "
+            "and wrote nothing beside them, a size known only when a level-0 request read or wrote exactly that many "
+            "(cached plus written); usage above that count contradicts it and measures nothing. Every metric of "
             "an edited level counts only those measured rows (`n/a` when there are none); overlay.jsonl keeps every "
             "row. File hit, lines overlap and verified citations show where an answer looked, not which version of "
             "the fact it gives: a quote of text the original and the edited line share, or of an aside added beside "

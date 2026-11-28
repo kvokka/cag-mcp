@@ -395,14 +395,18 @@ last breakpoint (`responses.input_tokens.count` with the input items up to that 
 settings that render before it or rewrite it: `text`, `reasoning`, `instructions`, `tools`; the endpoint bills nothing)
 and records the count as `breakpoint_tokens`. The prefix is rendered alike in both, so the count is at least the
 number of tokens up to the last breakpoint; a failed count leaves it unknown. A request reached its breakpoint only when its cached plus written tokens equal that
-count (`provider.whole_prefix`). Usage above the count contradicts it: such a request reached nothing, and while any
-request of the prefix, up to and including a read, covered more than its count, the read's coverage is undecided and
-its line says so (a write above its count is reported as contradicting the count, not as a partial write); any framing the provider counts after the breakpoint only makes the count unreachable, and every conclusion that
+count (`provider.whole_prefix`). A request without a count of its own (its count failed, say on a resumed run) is
+checked against the count recorded for the same rendered prefix (its probe and prefix). Usage above the count
+contradicts it: such a request reached nothing and shows no state of its entry, so a read that cached nothing and
+wrote more than the count is no miss and one that cached more than it is no hit; both are left out of every
+conclusion as not shown to have read their whole entry. While any request of the prefix, up to and including a read,
+covered more than its count, the read's coverage is undecided and its line says so (a write above its count is
+reported as contradicting the count, not as a partial write); any framing the provider counts after the breakpoint only makes the count unreachable, and every conclusion that
 needs a whole entry then stays undecided. Usage alone never shows it: the same counters come from a whole prefix and
 a tail or from a shorter cached span and more uncached input, so neither the uncached input nor a comparison among
 requests (which can all stop equally short) certifies a breakpoint. A read counts as having read its whole entry only
 when some observed request of its probe and prefix, up to and including the read itself, reached the count, none of
-them covered more than its count, and the read's cached tokens reach it too. Otherwise its coverage is undecided, and its line gives the raw counters and the
+them covered more than its count, and the read's cached tokens equal it. Otherwise its coverage is undecided, and its line gives the raw counters and the
 bounds that were observed: at least the most any request of the prefix read or wrote (a later request that covers
 fewer tokens does not shrink it) and at most the count. An S4 short read, whose prefix is never written on its own,
 is thus shown whole only by its own usage against its own count. An original write counts (for the
@@ -613,17 +617,23 @@ level-0 request itself cut after its cache breakpoint, with its answer schema an
 each level-0 row, from `responses.input_tokens.count` as in the research rule above; the largest when they differ), and
 it counts only when some level-0 request read or wrote exactly that many tokens (cached plus written): the usage alone
 cannot tell a whole base from a shorter cached span. Usage above the count contradicts it: when a level-0 request
-covered more than its count the base is unknown, and a later row that read more than the base's count is not
-measured. Otherwise the run reports that it could not measure cached overlays and
+covered more than its count the base is unknown, and a later row whose cached plus written tokens exceed the
+base's count is not measured: its one cache breakpoint closes the base, so it can neither read nor write past it, and
+a row that read the whole base and wrote beside it contradicts the count as well. A measured row read exactly the
+count and wrote nothing. Otherwise the run reports that it could not measure cached overlays and
 every edited level shows `n/a`; the rows keep their raw usage. The report gives the count per level and computes every
 metric of an edited level from its measured rows only (`n/a` when there are none; `overlay.jsonl` keeps every row).
 File hit, lines overlap and verified citations show where an answer looked, not which version of the fact it gives: a
 quote of text both versions share, or of an aside added beside the edit, verifies and overlaps the edited lines. So
 two more columns score the fact the question asks about, `old_fact` at level 0 and `new_fact` above it:
 `states_fact`, an answer that is the fact (the whole answer, whitespace normalized, case folded, stripped of quotes
-and a final period, equals the fact or one of the edit's accepted short answers; a sentence that mentions the fact,
-rejects it or gives a longer value such as `3.130` does not count), and `quotes_fact`, a verified citation on the
-expected lines whose quote holds the fact as a whole value. A correct citation counts in `quotes_fact` whatever the
+and a final period, equals the fact or one of the edit's accepted short answers, normalized the same way; a
+sentence that mentions the fact,
+rejects it or gives a longer value such as `3.130` does not count), and `quotes_fact`, a verified citation of the
+edited file whose quote, where it stands in that file, spans an occurrence of the fact that is a whole value in the
+file text and lies within the expected anchor (`old` at level 0). The boundaries are checked in the file, not in the
+quote: `Avoid Python 3.13` verifies against a line `Avoid Python 3.130.` but quotes part of a longer value, and a
+quote of the fact outside the anchor does not count. A correct citation counts in `quotes_fact` whatever the
 answer says. The report says plainly when the run could not measure cached overlays, for example when level 0 failed or the corpus is below the
 provider's cache minimum.
 

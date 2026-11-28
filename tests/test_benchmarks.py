@@ -384,13 +384,17 @@ def test_correcting_an_unanswered_question_rescores_every_system(tmp_path: Path)
 def test_an_accepted_abstention_rescores_every_system(tmp_path: Path):
     files = {"docs/a.md": "Intro.\nThe limit was removed in 2.0.\n"}
     cite = {"path": "docs/a.md", "quote": "The limit was removed in 2.0.", "verified": True, "start": 2, "end": 2}
+    intro = {"path": "docs/a.md", "quote": "Intro.", "verified": True, "start": 1, "end": 1}
     answers = {
         "right": {"answer": "100.", "answered": True, "citations": [cite]},
-        "abstains": {"answer": "The docs no longer say.", "answered": False, "citations": []},
+        # quotes the expected line while explaining that the docs give no answer: a mismatch all the same
+        "abstains": {"answer": "The docs no longer say.", "answered": False, "citations": [intro]},
         "also-abstains": {"answer": "Not documented.", "answered": False, "citations": []},
     }
+    judged = []
 
     def claude(args, cwd, prompt):  # accepts abstentions only: the documented limit is gone
+        judged.append(prompt)
         ok = '"answered": false' in prompt
         return bench._envelope({"correct": ok, "reasoning": "the limit is no longer documented" if ok else "no"})
 
@@ -398,7 +402,9 @@ def test_an_accepted_abstention_rescores_every_system(tmp_path: Path):
     q["expected"][0]["anchor"] = "Intro."
     rows = bench.run_questions(StubSystems(files, answers, tmp_path), list(answers), [q], tmp_path, claude)
     by = {r["system"]: r for r in rows}
-    assert by["abstains"]["original"]["line_overlap"] is False and by["abstains"]["adjudicated"]["line_overlap"]
+    assert len(judged) == 3 and by["abstains"]["judge"]["correct"] and not by["right"]["judge"]["correct"]
+    assert by["abstains"]["original"] == {"file_hit": False, "line_overlap": False, "verified_ratio": 1.0}
+    assert by["abstains"]["adjudicated"]["line_overlap"]
     assert by["also-abstains"]["adjudicated"]["line_overlap"] is True
     assert by["right"]["adjudicated"]["line_overlap"] is False  # rescored against the corrected golden set
     (correction,) = bench.load_jsonl(tmp_path / "adjudication.jsonl")

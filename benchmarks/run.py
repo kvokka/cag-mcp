@@ -119,8 +119,9 @@ def score(q: dict[str, Any], result: dict[str, Any], expected: list[tuple[str, i
     if q["type"] == "unanswered":
         correct = not result.get("answered", True)
         return {"file_hit": correct, "line_overlap": correct, "verified_ratio": _ratio(result)}
-    file_hit = any(c["path"] == p for c in cited for p, _, _ in expected)
-    overlap = any(
+    answered = bool(result.get("answered"))  # an abstention that quotes the expected line is still not an answer
+    file_hit = answered and any(c["path"] == p for c in cited for p, _, _ in expected)
+    overlap = answered and any(
         c["path"] == p and s is not None and c["start"] <= e and s <= c["end"] for c in cited for p, s, e in expected
     )
     return {"file_hit": file_hit, "line_overlap": overlap, "verified_ratio": _ratio(result)}
@@ -446,7 +447,10 @@ def run_questions(sys_: Systems, systems: list[str], questions: list[dict], out:
                 exp = expected_ranges(q, sys_.files)
                 row = {"system": system, "label": LABELS.get(system, system), "question": q["id"], "type": q["type"]}
                 row |= result | {"original": score(q, result, exp)}
-                if not row["original"]["line_overlap"] and "error" not in result:
+                # a mismatch: no overlap with the expected lines, or `answered` disagrees with the golden set
+                answerable = q["type"] != "unanswered"
+                mismatch = not row["original"]["line_overlap"] or bool(result.get("answered")) != answerable
+                if mismatch and "error" not in result:
                     try:
                         row["judge"] = judge(claude, sys_.claude_dir, sys_.files, q, result)
                     except ClaudeError as e:

@@ -446,13 +446,15 @@ and a string `reasoning`). A failed run, an error envelope or a missing or malfo
 as an error, never as an answer or a verdict.
 
 Per system and question the harness records whether an expected file was cited, whether the cited lines overlap the
-expected ones, the time to answer (the summary gives the median over the successful rows), tokens by kind and the cost, priced per request (including the long-prompt rate
+expected ones (both count only an answer: a reply with `answered` false scores neither on an answerable question,
+whatever it quotes, and on a question the golden set calls unanswered both mean a correct abstention), the time to answer (the summary gives the median over the successful rows), tokens by kind and the cost, priced per request (including the long-prompt rate
 above 272,000 input tokens). The naive baseline's cost includes its embeddings, priced at the rate of the
 `text-embedding-3-small` model page; the index is embedded once, within its first question, and kept only when every batch succeeded (after a failed batch the next question builds it again). A failed row counts as
 wrong and is left out of time, tokens and cost, so a broken system never looks fast or cheap. The grep agent's cost
 is the one `claude -p` reports. The benchmark has no spend guard of its own.
 
-Every mismatch goes to a judge (`claude -p` on Opus 5.5) that reads the cited lines and decides whether the answer
+Every mismatch goes to a judge (`claude -p` on Opus 5.5): a row with no overlap, or whose `answered` disagrees with
+the golden set (failed rows are never judged). The judge reads the cited lines and decides whether the answer
 is right. An accepted answer updates one shared adjudicated golden set: its verified citations become expected
 sources, a question the golden set called unanswered becomes answerable, and an accepted abstention turns a question
 the golden set called answerable into an unanswered one. Every correction is logged with its

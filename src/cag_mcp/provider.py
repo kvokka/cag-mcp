@@ -146,13 +146,27 @@ def request_bytes(request: dict[str, Any]) -> int:
 
 
 def prefix_tokens(client: Any, request: dict[str, Any], api_key: str | None = None) -> int | None:
-    """The provider's input token count (`responses.input_tokens.count`, which bills nothing) of `request` cut after
-    its cached prefix: its first input item alone, without the later messages or an answer schema. The prefix is
-    tokenized alike in both, so this is at least the number of tokens up to the request's last cache breakpoint, and
-    a request that read and wrote this many tokens covered everything up to it; any framing the provider counts after
-    the breakpoint only makes the bound unreachable. None when the count fails: the size is then unknown."""
+    """The provider's input token count (`responses.input_tokens.count`, which bills nothing) of `request` itself cut
+    after its last cache breakpoint: the same model, input items up to and including the last block that carries a
+    `prompt_cache_breakpoint`, and the settings that render before it or rewrite it (`text` with an answer schema,
+    `reasoning`, `instructions`, `tools`). The prefix is rendered alike in both, so this is at least the number of
+    tokens up to that breakpoint, and a request that read and wrote this many tokens covered everything up to it; any
+    framing the provider counts after the breakpoint only makes the bound unreachable. None when the request has no
+    breakpoint or the count fails: the size is then unknown."""
+    marks = [
+        (i, j)
+        for i, item in enumerate(request["input"])
+        if isinstance(item["content"], list)
+        for j, block in enumerate(item["content"])
+        if block.get("prompt_cache_breakpoint")
+    ]
+    if not marks:
+        return None
+    i, j = marks[-1]
+    head = request["input"][:i] + [request["input"][i] | {"content": request["input"][i]["content"][: j + 1]}]
+    settings = {k: request[k] for k in ("text", "reasoning", "instructions", "tools") if k in request}
     try:
-        return client.responses.input_tokens.count(model=request["model"], input=request["input"][:1]).input_tokens
+        return client.responses.input_tokens.count(model=request["model"], input=head, **settings).input_tokens
     except openai.OpenAIError:
         return None
 

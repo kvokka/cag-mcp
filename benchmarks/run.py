@@ -36,9 +36,10 @@ import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
-from cag_mcp import citations, provider, reporting, store
+from cag_mcp import citations, provider, reporting
 from cag_mcp.corpus import attr, file_block, render_prefix, select
 from cag_mcp.engine import Engine
 from cag_mcp.fake import FakeClient
@@ -131,17 +132,29 @@ def score(q: dict[str, Any], result: dict[str, Any], expected: list[tuple[str, i
     return {"file_hit": file_hit, "line_overlap": overlap, "verified_ratio": _ratio(result)}
 
 
-def cites_change(result: dict[str, Any], expected: list[tuple[str, int | None, int | None]], stale: str) -> bool:
-    """Whether an answer quotes the edited fact itself: a verified citation on the expected lines whose quote is not
-    in `stale`, the file with the original fact in its place. A quote both versions share (the unchanged start of the
-    edited line) verifies and overlaps those lines, but does not show that the answer reflects the edit."""
+def _norm(text: str) -> str:
+    """Text as facts are compared: whitespace collapsed, case folded."""
+    return " ".join(text.split()).casefold()
+
+
+def states_fact(result: dict[str, Any], fact: str, other: str) -> bool:
+    """Whether an answer gives the level's version of the fact the question asks about (`old_fact` at level 0,
+    `new_fact` above it) and not the other one: an answer that names both does not say which holds."""
+    answer = _norm(result.get("answer", ""))
+    return bool(result.get("answered")) and _norm(fact) in answer and _norm(other) not in answer
+
+
+def quotes_fact(result: dict[str, Any], expected: list[tuple[str, int | None, int | None]], fact: str) -> bool:
+    """Whether an answer cites the level's fact itself: a verified citation on the expected lines whose quote holds
+    the fact. A quote of other text on those lines (the start the two versions share, an aside added beside the
+    edit) verifies and overlaps them, but does not show the fact."""
     return bool(result.get("answered")) and any(
         c.get("verified")
         and c["path"] == p
         and s is not None
         and c["start"] <= e
         and s <= c["end"]
-        and citations.locate(stale, c["quote"]) is None
+        and _norm(fact) in _norm(c["quote"])
         for c in result.get("citations", [])
         for p, s, e in expected
     )
@@ -634,7 +647,10 @@ def apply_edits(root: Path, files: dict[str, str], edits: list[dict], level: int
     Each edit's expected fact (`old` at level 0, `anchor` above) must resolve to the very text the edit replaced, or
     else the level is refused: a quote of an earlier copy of the same text would be scored as the edited fact. An edit
     whose `new` text is its `old` one or keeps all of it, or whose anchor is also part of the `old` text (whitespace
-    normalized, as citations match), is refused too: it would score the original fact as the edited one.
+    normalized, as citations match), is refused too: it would score the original fact as the edited one. So is an
+    edit without `old_fact` and `new_fact`, the fact the question asks about before and after it, unless `old_fact` is
+    part of `old` and not of `new`, and `new_fact` part of the anchor and not of `old` (whitespace normalized, case
+    folded, as answers are scored): only then does stating or quoting it tell the two versions apart.
     """
     new = dict(files)
     spans: dict[str, tuple[str, int, int]] = {}  # edit id -> (path, start, end) offsets of the text it put there
@@ -659,6 +675,23 @@ def apply_edits(root: Path, files: dict[str, str], edits: list[dict], level: int
                 f"edit {e['id']}: its anchor `{e['anchor']}` is also part of its `old` text, so it does not tell the "
                 "edited fact from the original"
             )
+        if level:  # the facts are scored at every level; run_overlay checks every level before it asks
+            if missing := [k for k in ("old_fact", "new_fact") if not isinstance(e.get(k), str) or not e[k].strip()]:
+                raise SystemExit(
+                    f"edit {e['id']}: no {' or '.join(f'`{k}`' for k in missing)}: the fact the question asks about, as "
+                    "the `old` and the `new` text state it"
+                )
+            was, now = _norm(e["old_fact"]), _norm(e["new_fact"])
+            if was not in old.casefold() or was in new_fact.casefold():
+                raise SystemExit(
+                    f"edit {e['id']}: its `old_fact` `{e['old_fact']}` must be part of its `old` text and not of its "
+                    "`new` one, or the edit does not change the fact the question asks about"
+                )
+            if now not in anchor.casefold() or now in old.casefold():
+                raise SystemExit(
+                    f"edit {e['id']}: its `new_fact` `{e['new_fact']}` must be part of its anchor (and so of its `new` "
+                    "text) and not of its `old` text, or a quote or answer of it does not show the edit"
+                )
         delta = len(fact) - len(e["old"])
         for k, (p, s, end) in spans.items():
             if p != path or end <= at:
@@ -703,6 +736,19 @@ def apply_edits(root: Path, files: dict[str, str], edits: list[dict], level: int
     return new
 
 
+class _Sent:
+    """`client` that keeps the last Responses request sent through it (`last`), so the size of the prefix an answer
+    used is counted on that very request, with its schema and reasoning settings."""
+
+    def __init__(self, client: Any):
+        self.client, self.last = client, None
+        self.responses = SimpleNamespace(create=self._create, input_tokens=client.responses.input_tokens)
+
+    def _create(self, **request: Any) -> Any:
+        self.last = request
+        return self.client.responses.create(**request)
+
+
 def run_overlay(
     work: Path, corpus: Path, include: list[str], edits: list[dict], out: Path, client: Any, key: str
 ) -> list[dict]:
@@ -718,23 +764,22 @@ def run_overlay(
         selected = select(root, tuple(include), BENCH_EXCLUDE, respect_gitignore=False).files
         for level in OVERLAY_LEVELS:
             apply_edits(root, selected, edits, level)
-    rows, sizes = [], {}  # sizes: snapshot id -> the provider's count of its prefix alone (`provider.prefix_tokens`)
+    rows, sent = [], _Sent(client)
     for level in OVERLAY_LEVELS:
         if (work / "corpus").exists():
             shutil.rmtree(work / "corpus")
         root = copy_corpus(corpus, work, include)
-        sys_ = Systems(work, root, include, client, None, key)
+        sys_ = Systems(work, root, include, sent, None, key)
         eng = sys_.engine(ANSWER_MODELS[0], extra_toml="[overlay]\nmax_percent = 0\nmax_tokens = 0\n")
         files = apply_edits(root, sys_.files, edits, level)
         changed = changed_bytes(sys_.files, files)
         total = sum(len(t.encode()) for t in sys_.files.values())
         for e in edits:
             base = {"level": level, "changed_percent": round(100 * changed / total, 2), "edit": e["id"]}
-            # the file as it would read with the original fact instead of the edited one, all else equal; the first
-            # copy of the `new` text is the edit's own, as apply_edits refused an anchor that resolves earlier
-            stale = files[e["path"]].replace(e["new"], e["old"], 1) if level else None
+            # the fact this level's answer should give, and the other version of it
+            fact, other = (e["new_fact"], e["old_fact"]) if level else (e["old_fact"], e["new_fact"])
             q = {"type": "direct", "expected": [{"path": e["path"], "anchor": e["anchor"] if level else e["old"]}]}
-            started = time.monotonic()
+            started, sent.last = time.monotonic(), None
             try:
                 r = eng.answer(e["question"])
             except Exception as ex:  # recorded, never counted as fast, cheap or right
@@ -744,18 +789,14 @@ def run_overlay(
                     | {"error": provider.redact(str(ex), key)}
                     | billed
                     | score(q, {"error": 1}, [])
-                    | ({"changed_fact": False} if level else {})
+                    | {"states_fact": False, "quotes_fact": False}
                 )
                 continue
-            if level == 0 and r["snapshot"] not in sizes:  # the size of the base, independent of any request's usage
-                snap = store.Snapshot(store.corpus_dir(work / "state", eng.project_root, "default") / r["snapshot"])
-                prefix_only = provider.build_request(
-                    model=ANSWER_MODELS[0], prefix=snap.prefix().decode(), tail=[], ttl="12h", effort=None
-                )
-                sizes[r["snapshot"]] = provider.prefix_tokens(client, prefix_only, key)
+            expected = expected_ranges(q, files)
             rows.append(
                 base
-                | ({"base_tokens": sizes[r["snapshot"]]} if level == 0 else {})
+                # the size of the base: the provider's count of the request this answer sent, cut after its breakpoint
+                | ({"base_tokens": sent.last and provider.prefix_tokens(client, sent.last, key)} if level == 0 else {})
                 | {
                     "seconds": round(time.monotonic() - started, 3),
                     "snapshot": r["snapshot"],
@@ -764,8 +805,8 @@ def run_overlay(
                     "citations": r["citations"],
                 }
                 | _billing(r["usage"], r["cost_usd"])
-                | score(q, r, expected_ranges(q, files))
-                | ({"changed_fact": cites_change(r, expected_ranges(q, files), stale)} if level else {})
+                | score(q, r, expected)
+                | {"states_fact": states_fact(r, fact, other), "quotes_fact": quotes_fact(r, expected, fact)}
             )
     check_overlay(rows)
     with (out / "overlay.jsonl").open("w") as f:
@@ -778,10 +819,11 @@ def check_overlay(rows: list[dict]) -> list[str]:
 
     A later row measures an overlay only when level 0 succeeded on one snapshot that the provider cache holds, and
     the row answered from that snapshot, sent an overlay and read the whole cached base: at least `base_tokens`, the
-    provider's count of the snapshot's prefix alone (`provider.prefix_tokens`, an upper bound on the tokens up to the
-    cache breakpoint). A read of only part of the prefix is no answer from the base. The base is known only when a
-    level-0 request read or wrote that many tokens (cached plus written); the usage alone cannot show it, since the
-    same counters come from a whole prefix or a shorter cached span, so otherwise the base is unknown.
+    provider's count of a level-0 request cut after its cache breakpoint, schema and reasoning settings included
+    (`provider.prefix_tokens`, an upper bound on the tokens up to the breakpoint; the largest when they differ). A read
+    of only part of the prefix is no answer from the base. The base is known only when a level-0 request read or wrote
+    that many tokens (cached plus written); the usage alone cannot show it, since the same counters come from a whole
+    prefix or a shorter cached span, so otherwise the base is unknown.
     """
     level0 = [r for r in rows if r["level"] == 0]
     ok0 = [r for r in level0 if "error" not in r]
@@ -801,11 +843,11 @@ def check_overlay(rows: list[dict]) -> list[str]:
         for r in ok0
     ):
         problems.append(
-            "no level-0 request read or wrote as many tokens as the provider counts in the prefix alone (or the count "
-            "failed), so whether the whole base was cached is unknown"
+            "no level-0 request read or wrote as many tokens as the provider counts in it up to its cache breakpoint "
+            "(or the count failed), so whether the whole base was cached is unknown"
         )
     base = None if problems or not ok0 else ok0[0]["snapshot"]
-    cover = next(r["base_tokens"] for r in ok0 if r.get("base_tokens") is not None) if base else 0
+    cover = max(r["base_tokens"] for r in ok0 if r.get("base_tokens") is not None) if base else 0
     for r in rows:
         if r["level"] == 0:
             continue
@@ -826,7 +868,7 @@ def check_overlay(rows: list[dict]) -> list[str]:
             elif r["tokens"]["cached"] < cover:
                 why.append(
                     f"only part of the cached base was read ({r['tokens']['cached']:,} of the {cover:,} tokens the "
-                    "provider counts in its prefix)"
+                    "provider counts up to its cache breakpoint)"
                 )
         r["overlay_measured"] = not why
         r.pop("not_measured", None)
@@ -960,19 +1002,21 @@ def write_report(out: Path, corpus: Path, rows: list, overlay: list, systems: li
             "## Overlay degradation (cag-mcp on gpt-6-luna)\n\nChanged % is measured on the selected files of the "
             "copy. Level 0 is the base; a later row counts as measured from the cached base when it answered from the "
             "level-0 snapshot, sent an overlay and read the whole cached base: at least the tokens the provider "
-            "counts in the base's prefix alone, a size known only when a level-0 request read or wrote that many "
-            "(cached plus written). File hit, lines overlap and verified "
-            "citations of an edited level count only those measured rows (`n/a` when there are none); overlay.jsonl "
-            "keeps every row. A quote that the original and the edited line share verifies and overlaps the expected "
-            "lines without showing the edit, so the last column counts only answers that quote text found in the "
-            "edited version alone (`n/a` at level 0, which changes nothing).\n\n"
+            "counts in a level-0 request up to its cache breakpoint (answer schema and reasoning settings included), "
+            "a size known only when a level-0 request read or wrote that many (cached plus written). Every metric of "
+            "an edited level counts only those measured rows (`n/a` when there are none); overlay.jsonl keeps every "
+            "row. File hit, lines overlap and verified citations show where an answer looked, not which version of "
+            "the fact it gives: a quote of text the original and the edited line share, or of an aside added beside "
+            "the edit, verifies and overlaps the expected lines. The last two columns score the fact the question "
+            "asks about, the original one at level 0 and the edited one above it: an answer that states it and not "
+            "the other version, and an answer with a verified quote of it on the expected lines.\n\n"
         )
         if problems := check_overlay(overlay):
             text += "**This run could not measure cached overlays:** " + "; ".join(problems) + ".\n\n"
         text += (
             "| level % | changed % | questions | errors | from cached base + overlay | file hit | lines overlap "
-            "| verified citations (mean of per-answer ratios) | quotes the changed fact |\n"
-            "|---|---|---|---|---|---|---|---|---|\n"
+            "| verified citations (mean of per-answer ratios) | states the fact | quotes the fact |\n"
+            "|---|---|---|---|---|---|---|---|---|---|\n"
         )
         for level in OVERLAY_LEVELS:
             rs = [r for r in overlay if r["level"] == level]
@@ -985,7 +1029,8 @@ def write_report(out: Path, corpus: Path, rows: list, overlay: list, systems: li
             text += (
                 f"| {level} | {changed} | {len(rs)} | {sum(1 for r in rs if 'error' in r)} | {measured} "
                 f"| {_pct([r['file_hit'] for r in ms])} | {_pct([r['line_overlap'] for r in ms])} | {verified} "
-                f"| {'n/a' if level == 0 else _pct([r.get('changed_fact', False) for r in ms])} |\n"
+                f"| {_pct([r.get('states_fact', False) for r in ms])} "
+                f"| {_pct([r.get('quotes_fact', False) for r in ms])} |\n"
             )
     report = out / "REPORT.md"
     report.write_text(text)

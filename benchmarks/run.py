@@ -11,11 +11,11 @@ Edits file for the overlay degradation run (--edits), one JSON object per line:
      "question": "a question about the changed fact", "anchor": "verbatim text of the new fact"}
 
 The corpus is never modified in place: every system works on a temporary copy that holds only the selected regular
-files, never a `.claude/` directory or the generated `.cag-mcp.toml`. The Claude systems (grep agent, judge) run
-`claude -p` read-only in that copy: restricted mode (file tools confined to the copy, no user, project or local
-settings), safe mode (no hooks, CLAUDE.md, skills, plugins or other customizations; normal authentication), built-in
-tools limited to Read, Grep and Glob, no MCP servers, `dontAsk` permission mode, and JSON output validated against a
-schema.
+files, never a `.git` pointer, a `.claude/` directory or the generated `.cag-mcp.toml`. The Claude systems (grep
+agent, judge) run `claude -p` read-only in a second clean copy, which the engine never writes to: restricted mode
+(file tools confined to the copy, no user, project or local settings), safe mode (no hooks except managed ones, no
+CLAUDE.md, skills, plugins or other customizations; normal authentication), built-in tools limited to Read, Grep
+and Glob, no MCP servers, `dontAsk` permission mode, and JSON output validated against a schema.
 """
 
 from __future__ import annotations
@@ -167,6 +167,11 @@ class Systems:
         self.files = select(corpus, tuple(include), BENCH_EXCLUDE, respect_gitignore=False).files
         self._engines: dict[str, Engine] = {}
         self._chunks: list[dict[str, Any]] | None = None
+        # The Claude callers' own clean copy: the engine writes its .cag-mcp.toml into `corpus`, never into this one.
+        self.claude_dir = workdir / "claude-corpus"
+        for rel, text in self.files.items() if claude else ():
+            (self.claude_dir / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.claude_dir / rel).write_bytes(text.encode())
 
     def engine(self, model: str, root: Path | None = None, extra_toml: str = "") -> Engine:
         key = f"{model}:{root}"
@@ -228,17 +233,18 @@ class Systems:
         """Deliberately naive: fixed-size line chunks, one embedding each, brute-force cosine, top-k."""
         embed_tokens = 0
         if self._chunks is None:
-            self._chunks = []
+            chunks = []
             for path, text in self.files.items():
                 lines = text.splitlines()
                 for i in range(0, max(len(lines), 1), lines_per_chunk):
-                    self._chunks.append({"path": path, "text": "\n".join(lines[i : i + lines_per_chunk])})
-            for i in range(0, len(self._chunks), 256):
-                batch = self._chunks[i : i + 256]
+                    chunks.append({"path": path, "text": "\n".join(lines[i : i + lines_per_chunk])})
+            for i in range(0, len(chunks), 256):
+                batch = chunks[i : i + 256]
                 vecs, n = provider.embed(self.client, [c["text"] or " " for c in batch], api_key=self.key)
                 embed_tokens += n
                 for c, v in zip(batch, vecs, strict=True):
                     c["vec"] = v
+            self._chunks = chunks  # published only once every batch has its vectors
         (qv,), n = provider.embed(self.client, [question], api_key=self.key)
         embed_tokens += n
         top = sorted(self._chunks, key=lambda c: -_cosine(qv, c["vec"]))[:k]
@@ -252,7 +258,7 @@ class Systems:
 
     def _grep(self, which: str, question: str) -> dict[str, Any]:
         out = self.claude(
-            claude_args(CLAUDE_MODELS[which], provider.ANSWER_SCHEMA), self.corpus, CITE_PROMPT + question
+            claude_args(CLAUDE_MODELS[which], provider.ANSWER_SCHEMA), self.claude_dir, CITE_PROMPT + question
         )
         answer = structured(out)
         cites = answer.get("citations")
@@ -438,7 +444,7 @@ def run_questions(sys_: Systems, systems: list[str], questions: list[dict], out:
                 row |= result | {"original": score(q, result, exp)}
                 if not row["original"]["line_overlap"] and "error" not in result:
                     try:
-                        row["judge"] = judge(claude, sys_.corpus, sys_.files, q, result)
+                        row["judge"] = judge(claude, sys_.claude_dir, sys_.files, q, result)
                     except ClaudeError as e:
                         row["judge"] = {"error": str(e)}
                     if row["judge"].get("correct") and (change := adjudicate(gold[q["id"]], result)):

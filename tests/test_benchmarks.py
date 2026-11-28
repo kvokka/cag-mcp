@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import openai
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -217,7 +218,7 @@ def test_claude_runs_read_only_and_both_callers_read_structured_output(tmp_path:
     assert r["tokens"] == {"uncached": 12, "cached": 7890, "written": 3456, "output": 210}
     assert r["cost_usd"] == 0.0123
     q = {"id": "q", "type": "direct", "question": "?", "expected": []}
-    assert bench.judge(bench.real_claude, sys_.corpus, sys_.files, q, r) == verdict
+    assert bench.judge(bench.real_claude, sys_.claude_dir, sys_.files, q, r) == verdict
 
     for (args, kw), model in zip(run.calls, ("claude-haiku-5-5", "claude-opus-5-5"), strict=True):
         assert args[:4] == ["claude", "-p", "--model", model]
@@ -227,7 +228,7 @@ def test_claude_runs_read_only_and_both_callers_read_structured_output(tmp_path:
         assert flag["--disallowedTools"] == "mcp__*" and "--allowedTools" not in args
         assert "--restricted" in args and "--safe-mode" in args  # no local settings, hooks or customizations
         json.loads(flag["--json-schema"])
-        assert kw["cwd"] == sys_.corpus and kw["input"].strip()  # the prompt goes on stdin, the copy is the cwd
+        assert kw["cwd"] == sys_.claude_dir and kw["input"].strip()  # the prompt on stdin, the clean copy as the cwd
     assert '"correct"' in dict(zip(run.calls[1][0], run.calls[1][0][1:], strict=False))["--json-schema"]
 
 
@@ -237,32 +238,38 @@ def test_broad_masks_copy_no_claude_settings_and_measure_no_generated_config(tmp
     for rel in (".claude/settings.json", "docs/.claude/settings.local.json", ".cag-mcp.toml"):
         (corpus / rel).parent.mkdir(parents=True, exist_ok=True)
         (corpus / rel).write_text('{"hooks": {"PreToolUse": []}, "permissions": {"allow": ["Read(//**)"]}}\n')
+    (corpus / ".git").write_text("gitdir: /elsewhere/.git/worktrees/corpus\n")  # a worktree's pointer file
     work = tmp_path / "work"
     work.mkdir()
     root = bench.copy_corpus(corpus, work, ["**/*"])
-    assert not list(root.rglob(".claude")) and not (root / ".cag-mcp.toml").exists()
+    assert not list(root.rglob(".claude")) and not (root / ".cag-mcp.toml").exists() and not (root / ".git").exists()
     assert (root / "docs/install.md").is_file()
     sys_ = bench.Systems(work, root, ["**/*"], bench.BenchClient(), bench.real_claude, "")
-    r = sys_.ask("cag:gpt-6-luna", "Which Python version does Widget require?")  # writes .cag-mcp.toml into root
-    assert (root / ".cag-mcp.toml").is_file() and "error" not in r
-    sys2 = bench.Systems(work, root, ["**/*"], bench.BenchClient(), bench.real_claude, "")
+    sys2 = bench.Systems(work, root, ["**/*"], bench.BenchClient(), None, "")
     assert ".cag-mcp.toml" not in sys2.files and ".cag-mcp.toml" not in bench.render_prefix(sys2.files)[0].decode()
-    snap = sys_.engine("gpt-6-luna").answer("Which Python version does Widget require?")["snapshot"]
-    manifest = json.loads(next((work / "state").rglob(f"{snap}/manifest.json")).read_text())
-    assert ".cag-mcp.toml" not in manifest["files"] and "docs/install.md" in manifest["files"]
 
     answer = {"answer": "3.12.", "answered": True, "citations": [{"path": "docs/install.md", "quote": "3.12"}]}
-    run = FakeRun(
-        (0, json.dumps(ENVELOPE | {"structured_output": answer}), ""),
-        (0, json.dumps(ENVELOPE | {"structured_output": {"correct": True, "reasoning": "ok"}}), ""),
-    )
+    seen, real_run = [], subprocess.run
+
+    def run(args, **kw):  # records what each caller's working directory holds when claude starts
+        if args[0] != "claude":  # the engine's own git calls go through the same module
+            return real_run(args, **kw)
+        seen.append((args, kw["cwd"], sorted(p.relative_to(kw["cwd"]).as_posix() for p in kw["cwd"].rglob("*"))))
+        out = answer if "claude-opus-5-5" not in args else {"correct": False, "reasoning": "no"}
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(ENVELOPE | {"structured_output": out}), stderr="")
+
     monkeypatch.setattr(bench.subprocess, "run", run)
-    r = sys_.ask("grep:sonnet", "Which Python version does Widget require?")
-    q = {"id": "q", "type": "direct", "question": "?", "expected": []}
-    bench.judge(bench.real_claude, sys_.corpus, sys_.files, q, r)
-    for args, kw in run.calls:  # both callers: restricted to the copy, which holds no Claude settings
-        assert {"--restricted", "--safe-mode", "--strict-mcp-config"} <= set(args) and kw["cwd"] == root
-        assert not list(Path(kw["cwd"]).rglob(".claude"))
+    q = {"id": "q", "type": "direct", "question": "Which Python version?", "expected": [{"path": "nowhere.md"}]}
+    rows = bench.run_questions(sys_, ["cag:gpt-6-luna", "grep:sonnet"], [q], tmp_path, bench.real_claude)
+    assert (root / ".cag-mcp.toml").is_file() and all("error" not in r for r in rows)  # the CAG question ran first
+    for m in (work / "state").rglob("manifest.json"):
+        assert set(json.loads(m.read_text())["files"]) == set(sys_.files)
+    models = [args[args.index("--model") + 1] for args, _, _ in seen]
+    assert models == ["claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]  # judge, grep agent, judge
+    for args, cwd, contents in seen:  # every caller: restricted to a clean copy of exactly the selected files
+        assert {"--restricted", "--safe-mode", "--strict-mcp-config"} <= set(args) and cwd == sys_.claude_dir
+        assert {c for c in contents if (cwd / c).is_file()} == set(sys_.files)
+        assert not any(c == ".cag-mcp.toml" or c.startswith((".claude", ".git")) or "/.claude" in c for c in contents)
 
 
 @pytest.mark.parametrize(
@@ -307,7 +314,7 @@ class StubSystems:
     """Fixed answers per system, for adjudication tests."""
 
     def __init__(self, files, answers, corpus):
-        self.files, self.answers, self.corpus, self.key = files, answers, corpus, ""
+        self.files, self.answers, self.claude_dir, self.key = files, answers, corpus, ""
 
     def ask(self, system, question):
         answer = self.answers[system]
@@ -415,3 +422,25 @@ def test_question_file_is_validated(tmp_path: Path):
         assert "type must be one of" in str(e)
     else:
         raise AssertionError("expected SystemExit")
+
+
+def test_the_vector_index_is_kept_only_once_every_batch_succeeded(tmp_path: Path):
+    sys_ = _systems(tmp_path)
+    healthy = sys_.client.embeddings.create
+    calls = []
+
+    def flaky(model, input):
+        calls.append(len(input))
+        if len(calls) == 1:
+            raise openai.OpenAIError("connection reset")
+        return healthy(model=model, input=input)
+
+    sys_.client.embeddings = type("E", (), {"create": staticmethod(flaky)})()
+    q = {"id": "q", "type": "direct", "question": "Which Python version does Widget require?", "expected": []}
+
+    def no_judge(args, cwd, prompt):
+        raise bench.ClaudeError("no judge in this test")
+
+    first, second = bench.run_questions(sys_, ["naive-vector:gpt-6-luna"], [q, q | {"id": "q2"}], tmp_path, no_judge)
+    assert "error" in first and "error" not in second and second["answer"]
+    assert second["tokens"]["embedding"] > 0 and sys_._chunks and all("vec" in c for c in sys_._chunks)

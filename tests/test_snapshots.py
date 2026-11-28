@@ -228,3 +228,15 @@ def test_status_right_after_rebuilding_a_changed_checkout_shows_the_last_request
     write(project, {"docs/install.md": "changed\n"})
     engine.rebuild()
     assert f"last request (snapshot {old})" in engine.status()
+
+
+def test_the_fake_applies_a_small_diff_so_a_replaced_fact_is_quoted_and_verified(engine, project):
+    write(project, {".cag-mcp.toml": "[overlay]\nmax_percent = 50\n" + PROJECT_TOML})
+    filler = (project / "docs/filler.md").read_text()
+    write(project, {"docs/filler.md": filler + "Port is 1234.\n"})
+    first = engine.answer("What is the port?")
+    write(project, {"docs/filler.md": filler + "Port is 4321.\n"})
+    reply = engine.answer("What is the port?")
+    assert reply["snapshot"] == first["snapshot"] and reply["overlay_bytes"] > 0
+    assert "4321" in reply["answer"] and "1234" not in reply["answer"]
+    assert reply["citations"][0]["quote"] == "Port is 4321." and reply["citations"][0]["verified"]

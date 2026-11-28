@@ -24,6 +24,24 @@ from cag_mcp.provider import MIN_CACHEABLE_TOKENS, TTL_SECONDS, blocks_of
 
 _FILE_RE = re.compile(r'<file path="([^"]*)"(?: status="[a-z]+")?>\n(.*?)\n</file>', re.S)
 _DIFF_RE = re.compile(r'<diff path="([^"]*)">\n(.*?)</diff>', re.S)
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@")
+
+
+def _patch(old: str, diff: str) -> str:
+    """Apply a unified diff of the overlay to the snapshot's text of the file."""
+    src, out, pos, in_hunk = old.splitlines(), [], 0, False
+    for line in diff.splitlines():
+        if m := _HUNK_RE.match(line):
+            start = int(m[1]) - (m[2] != "0")  # an empty old side (`-a,0`) inserts after line a
+            out, pos, in_hunk = out + src[pos:start], start, True
+        elif in_hunk and line[:1] in (" ", "-"):
+            pos += 1
+            out += [line[1:]] if line[0] == " " else []
+        elif in_hunk and line[:1] == "+":
+            out.append(line[1:])
+    return "\n".join(out + src[pos:])
+
+
 _WORD_RE = re.compile(r"[A-Za-z0-9_]{4,}")
 
 
@@ -125,8 +143,7 @@ class FakeClient:
         for text in texts[:-1]:
             files.update(dict(_FILE_RE.findall(text)))  # overlay blocks come later and win
             for path, diff in _DIFF_RE.findall(text):
-                added = [ln[1:] for ln in diff.splitlines() if ln.startswith("+") and not ln.startswith("+++")]
-                files[path] = files.get(path, "") + "\n" + "\n".join(added)
+                files[path] = _patch(files.get(path, ""), diff)
         best, best_score = None, 0
         for path, body in files.items():
             for line in body.splitlines():

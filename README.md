@@ -327,7 +327,11 @@ S4 writes the long prefix in one piece and never the short one on its own; each 
 at the end of its own prefix. S3 and S4 each have two arms: A asks the short and the long prefix at the same time T,
 B asks the short prefix at 11 h and the long one at 13 h or 23 h. Arm A counts the canary as agreeing only when
 the short read hit and the long read read most of its input from the cache (its whole prefix, not only the short
-start), or neither did; each line shows both cached and input token counts. The extension questions (S2 and the B arms) run
+start), or neither did; each line shows both cached and input token counts. A pair counts only when both reads
+succeeded, every original write of the probe was recorded as billed (in S4 the long one) and no request of the probe
+was sent again after an interrupted attempt; a pair that fails this keeps its line, marked "not counted". The report
+gives the number of counted pairs out of the four scheduled and recommends the short request as a stand-in only
+when all four were counted and agreed. The extension questions (S2 and the B arms) run
 one trial per end point (13 h, 23 h), each on its own salt: the write(s), the read at 11 h, one terminal read. Each
 trial has a control on its own salt with the same writes and the terminal read alone, so no other request touches
 either entry before its terminal read.
@@ -341,7 +345,11 @@ the report uses the complete attempt). The spend is the cost of every record plu
 lost, its share of the worst-case estimate. A run directory refuses to resume with another `--model` or with live
 and dry mode swapped. Late steps run as soon as the process is back; every
 record carries the planned and the actual UTC time and the hours since the actual write of the cache entry it
-reads (a read that missed and wrote the entry again counts as a write).
+reads (a read that missed and wrote the entry again counts as a write). That age is unavailable (`n/a` in the
+table) when no write of the probe was observed, for example when the write failed or its response carried no
+`usage`. The report compares ages from the unrounded timestamps (`actual_ts`, `write_ts`) and rounds them only for
+display. A lifetime conclusion (S1, S8) leaves out reads of unknown age and the reads of a probe that was sent
+again after an interrupted attempt, and says which reads it left out; their rows and cost stay in the table.
 
 `--max-usd` (default 10; it must be a finite amount of 0 or more) stops the run, and `--smoke`, before the next
 request could take the estimated spend over

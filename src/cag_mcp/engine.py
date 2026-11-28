@@ -110,6 +110,8 @@ class Engine:
         live = []
         for snap in store.snapshots(self._cdir(s)):
             lg = snap.ledger()
+            if snap.model == s.model and lg.pinned and _overlay_for(snap, sel, s).empty:
+                return Choice(snap, Overlay(), "built by rebuild for this checkout")
             if snap.model == s.model and lg.alive(now, s.cache_read_extends_ttl):
                 live.append((_overlay_for(snap, sel, s), -(lg.last_write or 0), snap.id, snap, lg))
         if not live:
@@ -206,7 +208,11 @@ class Engine:
         s = self._settings(cfg, corpus)
         sel = self._select(s)
         snap = self._build(s, sel)
-        lg = snap.ledger()
+
+        def pin(lg: store.Ledger) -> None:
+            lg.pinned = True
+
+        lg = snap.update_ledger(pin)
         return (
             f"Snapshot {snap.id} of corpus `{s.name}`: {len(sel.files)} files, about {lg.prefix_tokens():,} tokens. "
             f"Its provider cache is written by the next question."

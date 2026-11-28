@@ -131,3 +131,17 @@ def test_unused_snapshots_are_removed_after_seven_days(engine, project, clock):
     engine.ask("q")
     ids = [s.id for s in store.snapshots(corpus_dir(engine))]
     assert old not in ids and len(ids) == 1
+
+
+def test_rebuild_is_used_by_the_next_question_then_ages_like_any_snapshot(engine, project, fake):
+    write(project, {".cag-mcp.toml": "[overlay]\nmax_percent = 50\n" + PROJECT_TOML})
+    engine.ask("q")
+    old = choose(engine).snapshot.id
+    filler = (project / "docs/filler.md").read_text()
+    write(project, {"docs/filler.md": filler.replace("Filler line 40 keeps", "Filler line 40 now keeps")})
+    assert choose(engine).snapshot.id == old  # a small overlay on the live snapshot is enough ...
+    engine.rebuild()
+    choice = choose(engine)
+    assert choice.snapshot.id != old and choice.overlay.empty and "rebuild" in choice.reason  # ... until rebuild
+    engine.ask("q")
+    assert len(fake.calls[-1]["input"]) == 2 and choice.snapshot.ledger().pinned is False

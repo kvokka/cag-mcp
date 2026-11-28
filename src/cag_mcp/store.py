@@ -68,6 +68,7 @@ class Ledger:
     last_request: dict[str, int] = field(default_factory=dict)
     mismatch_alive_not_read: int = 0
     mismatch_dead_but_read: int = 0
+    pinned: bool = False  # set by `rebuild`: the next question from a matching checkout uses this snapshot
 
     def ratio(self) -> float:
         return self.bytes_per_token or DEFAULT_BYTES_PER_TOKEN
@@ -134,6 +135,7 @@ class Snapshot:
             if not predicted_alive and usage.cached:
                 lg.mismatch_dead_but_read += 1
             lg.last_used = now
+            lg.pinned = False
             lg.requests += 1
             current = {kind: getattr(usage, kind) for kind in TOKEN_KINDS}
             for key, value in current.items():

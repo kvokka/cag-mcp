@@ -214,7 +214,8 @@ def test_s3_and_s4_put_the_cache_boundaries_where_each_arm_needs_them(tmp_path: 
         section = report.split(f"## {arm}")[1].split("## ")[0]
         assert (
             "(1 h after its write), long read at " in section
-            and "4 of 4 scheduled pairs" in section
+            # 12.5 h and 18 h: the short read misses and writes before the long read, which no longer counts
+            and "2 of 4 scheduled pairs" in section
             and "B: short read at 11 h" in section
             and "B: long read at 13 h" in section
         )
@@ -460,10 +461,9 @@ def test_an_incomplete_canary_comparison_is_no_stand_in():
     assert pair_line(lines, 6) == "A, planned 6 h: no pair (a read failed or did not run)."
     assert any("1 of 4 scheduled pairs are complete and valid" in x and "insufficient data" in x for x in lines)
     assert not any("stand in for" in line for line in lines)
-    # agreement on both states: live long entries at 1 h and 6 h, both entries gone at 12.5 h and 18 h
-    complete = [
-        r for t in research.CANARY_TS for r in canary(t, *((hit, long_hit) if t < 12 else ({"written": 5_000}, MISS)))
-    ]
+    # agreement on both states: live long entries at 1 h and 6 h, both entries gone at 12.5 h and 18 h, where the
+    # short read wrote nothing (so it cannot have displaced the long entry before the long read)
+    complete = [r for t in research.CANARY_TS for r in canary(t, *((hit, long_hit) if t < 12 else ({}, MISS)))]
     lines = research.implications("S3", complete)
     assert pair_line(lines, 18).endswith(": agree (both gone).")
     assert any("4 of 4 scheduled pairs" in x and "could stand in for checking a large entry" in x for x in lines)
@@ -496,7 +496,7 @@ def test_a_canary_pair_whose_long_read_went_out_hours_later_is_not_counted(tmp_p
     line = next(x for x in s3.splitlines() if x.startswith("- A, planned 1 h"))
     assert "(1 h after its write), long read at " in line and "(5 h)" in line
     assert line.endswith(": agree (both live) (not counted: the reads ran up to 14400 s apart, more than 300 s).")
-    assert "3 of 4 scheduled pairs are complete and valid" in s3 and "stand in for" not in s3
+    assert "1 of 4 scheduled pairs are complete and valid" in s3 and "stand in for" not in s3
 
 
 def test_a_long_read_that_hit_only_its_short_start_is_no_long_prefix_hit():
@@ -1073,7 +1073,7 @@ def test_the_live_client_makes_one_transport_attempt(tmp_path: Path, monkeypatch
 
 
 def test_four_valid_double_misses_are_no_canary_stand_in():
-    double_miss = ({"written": 5_000}, MISS)
+    double_miss = ({}, MISS)
     lines = research.implications("S3", [r for t in research.CANARY_TS for r in canary(t, *double_miss)])
     assert all(pair_line(lines, t).endswith(": agree (both gone).") for t in research.CANARY_TS)
     assert any("4 of 4 scheduled pairs" in x and "long entry was gone at every pair" in x for x in lines)
@@ -1306,9 +1306,7 @@ def test_a_partial_read_is_never_a_whole_entry_hit():
     assert "the prefix was not billed again as a write" in line
     # S3 A: four valid pairs; two long reads took 30,000 of the long entry and rewrote 25,000, two missed.
     part, short = {"cached": 30_000, "written": 25_000}, {"cached": 5_000}
-    rows = [
-        r for t in research.CANARY_TS for r in canary(t, *((short, part) if t < 12 else ({"written": 5_000}, MISS)))
-    ]
+    rows = [r for t in research.CANARY_TS for r in canary(t, *((short, part) if t < 12 else ({}, MISS)))]
     lines = research.implications("S3", rows)
     for t in (1, 6):
         assert pair_line(lines, t).endswith(
@@ -1591,8 +1589,8 @@ def test_an_s3_canary_whose_long_write_wrote_both_entries_is_no_pair(tmp_path: P
     r, _ = runner(tmp_path / "separate")
     assert r.run({"S3", "S4"}) == 0
     report = (r.run_dir / "REPORT.md").read_text()
-    assert "A: 4 of 4 scheduled pairs are complete and valid" in section(report, "S3")
-    assert "A: 4 of 4 scheduled pairs are complete and valid" in section(report, "S4")
+    assert "A: 2 of 4 scheduled pairs are complete and valid" in section(report, "S3")
+    assert "A: 2 of 4 scheduled pairs are complete and valid" in section(report, "S4")
 
 
 def test_a_write_billed_in_another_tier_qualifies_no_comparison():
@@ -1690,3 +1688,38 @@ def test_usage_above_the_providers_count_shows_no_whole_prefix(count: int):
     line = next(x for x in research.implications("S5", live) if x.startswith("S5-live prewarm ["))
     assert ("found no entry and wrote it again" in line) is agree
     assert ("its usage contradicts the count" in line) is not agree and "a partial write" not in line
+
+
+@pytest.mark.parametrize("sid", ["S3", "S4"])
+def test_a_canary_short_read_that_wrote_first_shows_no_state_of_the_long_entry(sid: str):
+    # Both writes confirmed; at 12.5 h and 18 h the short entry is gone, the short read misses and writes, and the
+    # long read then misses too: that write may have displaced the still-live long entry, so these pairs are
+    # observations, not evidence for the stand-in. 1 h and 6 h are healthy live pairs.
+    hit, long_hit = {"cached": 5_000}, {"cached": 55_000}
+    rows = [
+        r
+        for t in research.CANARY_TS
+        for r in canary(t, *((hit, long_hit) if t < 12 else ({"written": 5_000}, MISS)), sid=sid)
+    ]
+    if sid == "S4":  # the long prefix written in one piece, the short one never on its own
+        rows = [r for r in rows if not (r["action"] == "write" and "+" not in r["prefix_key"])]
+        for r in rows:
+            if r["action"] == "write":
+                r["usage"] |= {"cached": 0, "written": 55_000, "written_12h": 55_000}
+    lines = research.implications(sid, rows)
+    for t in (12.5, 18):
+        assert pair_line(lines, t).endswith(
+            ": agree (both gone) (not counted: the short read, sent first, wrote 5,000 tokens, which may have "
+            "displaced the entry the long read then met, so the pair does not show the state of the long entry "
+            "before it)."
+        )
+    assert all(pair_line(lines, t).endswith(": agree (both live).") for t in (1, 6))
+    assert any("A: 2 of 4 scheduled pairs are complete and valid" in x for x in lines)
+    assert not any("stand in for checking" in x for x in lines)
+    # a short read that wrote before a whole long read still shows a live long entry: a counted disagreement
+    for r in rows:
+        if r["action"] == "read" and r["hours_after_write"] == 18:
+            r["usage"] |= {"cached": 55_000, "written": 0, "written_12h": 0} if "+" in r["prefix_key"] else {}
+    lines = research.implications(sid, rows)
+    assert pair_line(lines, 18).endswith(": disagree.")
+    assert any("A: 3 of 4" in x and "the canary disagreed" in x for x in lines)

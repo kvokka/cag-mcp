@@ -1004,6 +1004,17 @@ def _arms(records: list[dict[str, Any]], sid: str) -> list[str]:
         # the widest distance the two requests' call boundaries allow between what they saw, unrounded
         apart = max(abs(lg["actual_ts"] - s["actual_ts"]), _done(lg) - s["actual_ts"], _done(s) - lg["actual_ts"])
         unprepared = _unprepared(rows)  # S3: two separate writes, the long one reading the short entry
+        # The pair is sequential: a write by the first read may have displaced the entry the second then met, so the
+        # second shows only what it saw, not the state before the pair. A short write can only remove the long
+        # entry, never create it, so a whole long read after it still shows a live long entry.
+        first, second = sorted((s, lg), key=lambda r: r["actual_ts"])
+        displaced = (
+            f"the {'short' if first is s else 'long'} read, sent first, wrote {first['usage']['written']:,} tokens, "
+            f"which may have displaced the entry the {'long' if first is s else 'short'} read then met, so the pair "
+            "does not show the state of the long entry before it"
+            if first["usage"]["written"] and not (first is s and l_state == "full")
+            else None
+        )
         why = (
             "a request of the probe was sent again after an interrupted attempt"
             if any(r.get("retry") for r in rows)
@@ -1015,7 +1026,7 @@ def _arms(records: list[dict[str, Any]], sid: str) -> list[str]:
             if partial
             else f"the reads ran up to {apart:.0f} s apart, more than {PAIR_SECONDS} s"
             if apart > PAIR_SECONDS
-            else None
+            else displaced
         )
         if why is None:
             agree.append(same)

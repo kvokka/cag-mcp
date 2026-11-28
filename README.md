@@ -345,7 +345,13 @@ wrote the rest up to its own breakpoint: a long write that found no short entry 
 leaves entries written together, not the ones the plan pairs; the same check holds for both S3 B arms), no request of the probe
 was sent again after an interrupted attempt, neither read fell short of a whole-entry read without being a miss, and the two reads ran at most
 300 s apart, measured as the widest distance their unrounded dispatch and return times allow (a pause, a budget stop
-or a slow request can part them); each line shows both actual read
+or a slow request can part them), and the read sent first wrote nothing. The pair is sequential: a write by the first
+read (the short read missing and writing its prefix again) may displace the long entry before the long read, so the
+second read shows what it saw, not the state of the long entry before the pair; such a pair stays an observation.
+The one exception is a whole long read after a short write, which still shows a live long entry (a short write cannot
+create it). The plan has no long-only read at a canary's age, so a gone long entry after a short read that wrote is
+never counted, and with a real provider (which writes on a miss) the stand-in recommendation below is not reached
+from arm A alone. Each line shows both actual read
 times, and a pair that fails this keeps its line, marked "not counted". Each agreeing pair says whether the long
 entry was live or gone. The report gives the number of counted pairs out of the four scheduled and recommends the
 short request as a stand-in only when all four were counted and agreed, with the long entry live at some pairs and

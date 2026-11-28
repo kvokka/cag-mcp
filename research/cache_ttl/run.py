@@ -449,7 +449,8 @@ class Runner:
                 results: list[dict[str, Any]] = [{}] * step["n"]
 
                 def one(i: int, results: list = results, req: dict = req, each: float = estimate / step["n"]) -> None:
-                    results[i] = self.call(req, each)
+                    sent = self.clock()  # each copy's own span: S7 claims a race only when all spans overlap
+                    results[i] = {"sent_ts": sent} | self.call(req, each) | {"done_ts": self.clock()}
 
                 threads = [threading.Thread(target=one, args=(i,)) for i in range(step["n"])]
                 for t in threads:
@@ -558,14 +559,21 @@ def _lifetime(reads: list[dict[str, Any]], ttl: str, label: str, rows: list[dict
             "their original write was not observed or their probe was sent again after an interrupted attempt."
         )
     early = [r for r in miss if _age(r) < _ttl_hours(ttl)]
+    within = [r for r in hit if _age(r) < _ttl_hours(ttl)]
     late = [r for r in hit if _age(r) >= _ttl_hours(ttl)]
     if early:
         out.append(
             f"A read missed before the documented {ttl} minimum ({_hours(early)}): entries can die early, so "
             "warm-up is worth studying for this size."
         )
-    elif hit:
-        out.append(f"No read missed before the documented {ttl} minimum: within it the server needs no warm-up.")
+    elif within:  # only reads that ran inside the minimum say anything about it
+        oldest = max(within, key=_age)
+        out.append(
+            f"No read missed before the documented {ttl} minimum (reads within it hit up to {_h(oldest)}): "
+            "within that span the server needs no warm-up."
+        )
+    elif reads:
+        out.append(f"No counted read ran within the documented {ttl} minimum: this says nothing about early deaths.")
     if late:
         out.append(f"Reads hit past {ttl} ({_hours(late)}): the backend kept the entry longer than the minimum.")
     return out
@@ -714,7 +722,9 @@ def _arms(records: list[dict[str, Any]], sid: str) -> list[str]:
             + (f" (not counted: {why})." if why else ".")
         )
     counted = f"{len(agree)} of {len(CANARY_TS)} scheduled pairs are complete and valid"
-    if not all(agree):
+    if not agree:
+        out.append(f"A: {counted}: insufficient data, the canary is not tested.")
+    elif not all(agree):
         out.append(
             f"A: {counted}; the canary disagreed at least once, so a short request cannot tell whether the "
             "long entry lives."
@@ -824,7 +834,10 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
                     f"tail at {_h(r)}: cached {u['cached']:,}, written {u['written']:,}, "
                     f"uncached {r['uncached']:,}: "
                     + (
-                        "the prefix was not billed again as a write and the tail was billed as ordinary input."
+                        "no earlier write of the prefix was observed, so this cannot show whether a tail bills the "
+                        "prefix again."
+                        if _age(r) is None
+                        else "the prefix was not billed again as a write and the tail was billed as ordinary input."
                         if u["cached"] and not u["written"]
                         else "nothing was read from or written to the cache."
                         if not u["cached"] and not u["written"]
@@ -837,6 +850,12 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
         parallel = [r for r in ok if r["action"] == "parallel"]
         sent = [r for r in rows if r["action"] == "parallel"]
         writes = sum(1 for r in parallel if r["usage"]["written"])
+        # every copy went out before any came back; records without the spans prove no race
+        together = (
+            bool(sent)
+            and all("sent_ts" in r for r in sent)
+            and max(r["sent_ts"] for r in sent) <= min(r["done_ts"] for r in sent)
+        )
         if retried := any(r.get("retry") for r in sent):
             out.append(
                 "The parallel step was sent again after an interrupted attempt that may have written the entry: "
@@ -851,6 +870,9 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
                 "More than one write was billed: the server's cold-write lock is what prevents that cost."
                 if writes > 1
                 else "One write was billed: the provider itself serialized the cold start."
+                if writes == 1 and len(parallel) == len(sent) and together
+                else "One write was billed, but the copies did not all overlap in time (or their send and return "
+                "times were not recorded): this does not establish that the provider serializes a cold start."
                 if writes == 1 and len(parallel) == len(sent)
                 else f"One write was billed, but {len(sent) - len(parallel)} of {len(sent)} copies failed: this does "
                 "not establish that the provider serializes a cold start."

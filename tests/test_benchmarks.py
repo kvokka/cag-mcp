@@ -414,7 +414,7 @@ def test_an_accepted_abstention_rescores_every_system(tmp_path: Path):
 def test_a_failed_judge_is_recorded_and_changes_nothing(tmp_path: Path):
     files = {"docs/a.md": "One.\nTwo.\n"}
     cite = {"path": "docs/a.md", "quote": "Two.", "verified": True, "start": 2, "end": 2}
-    answers = {"a": {"answer": "Two.", "answered": True, "citations": [cite]}}
+    answers = {"a": {"answer": "Two.", "answered": True, "citations": [cite], "seconds": 1.0}}
 
     def claude(args, cwd, prompt):
         raise bench.ClaudeError("claude exited with 1: boom")
@@ -423,6 +423,8 @@ def test_a_failed_judge_is_recorded_and_changes_nothing(tmp_path: Path):
     (row,) = bench.run_questions(StubSystems(files, answers, tmp_path), ["a"], [q], tmp_path, claude)
     assert row["judge"] == {"error": "claude exited with 1: boom"}
     assert row["adjudicated"] == row["original"] and not (tmp_path / "adjudication.jsonl").read_text()
+    report = bench.write_report(tmp_path, tmp_path, [row], [], ["a"], True).read_text()
+    assert "1 mismatches went to the judge; 1 got no verdict (the judge failed)" in report
 
 
 def test_failed_rows_do_not_look_fast_or_cheap():

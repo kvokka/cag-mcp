@@ -664,6 +664,49 @@ def test_s6_without_cache_activity_reports_no_write():
     assert "nothing was read from or written to the cache" in line and "billed again" not in line
 
 
+def test_s7_claims_a_serialized_cold_start_only_when_every_copy_overlapped():
+    def copies(*spans):
+        return [
+            rec("S7", "parallel", 0, written=int(i == 0), cached=int(i > 0), replica=i) | span
+            for i, span in enumerate(spans)
+        ]
+
+    raced = copies(*({"sent_ts": START + i, "done_ts": START + 10 + i} for i in range(5)))
+    assert any("serialized the cold start" in x for x in research.implications("S7", raced))
+    late = copies(*({"sent_ts": START + 20 * i, "done_ts": START + 20 * i + 10} for i in range(5)))
+    unrecorded = copies(*({} for _ in range(5)))
+    for rows in (late, unrecorded):
+        lines = research.implications("S7", rows)
+        assert any("did not all overlap in time" in x for x in lines)
+        assert not any("serialized the cold start" in x for x in lines)
+
+
+def test_s6_without_an_observed_write_makes_no_billing_claim():
+    s6 = [rec("S6", "write", 0, error="no usage"), rec("S6", "tail", 0.5, written=55_000, hours_after_write=None)]
+    s6[1]["uncached"] = 55_000
+    line = next(line for line in research.implications("S6", s6) if line.startswith("tail"))
+    assert "no earlier write of the prefix was observed" in line and "billed again as a write" not in line
+
+
+def test_no_warm_up_claim_without_a_read_inside_the_minimum():
+    late = [
+        rec("S1-5k-14h", "write", 0, written=5_000, tokens=5_000),
+        rec("S1-5k-14h", "read", 14, 5_000, tokens=5_000),
+    ]
+    lines = research.implications("S1", late)
+    assert any("No counted read ran within the documented 12h minimum" in x for x in lines)
+    assert not any("No read missed" in x or "die early" in x for x in lines)
+    inside = [rec("S1-5k-6h", "write", 0, written=5_000, tokens=5_000), rec("S1-5k-6h", "read", 6, 5_000, tokens=5_000)]
+    lines = research.implications("S1", late + inside)
+    assert any("No read missed before the documented 12h minimum (reads within it hit up to 6 h)" in x for x in lines)
+
+
+def test_no_canary_pair_is_not_reported_as_agreement():
+    lines = research.implications("S3", [rec("S3A-1h", "write", 0, written=5_000, tokens=5_000)])
+    assert any("0 of 4 scheduled pairs are complete and valid: insufficient data" in x for x in lines)
+    assert not any("agreed" in x for x in lines)
+
+
 def prewarm_pair(d: float, s1_age: float, s5_age: float, s1: dict, s5: dict) -> list[dict]:
     """The S1 55k probe and the S5 prewarm probe of planned delay `d`: each original write, then its read."""
     p1, p5 = f"S1-55k-{d:g}h", f"S5-prewarm-{d:g}h"

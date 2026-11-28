@@ -333,7 +333,7 @@ was sent again after an interrupted attempt, and the two reads went out at most 
 dispatch times (a pause or a budget stop between the two steps can part them); each line shows both actual read
 times, and a pair that fails this keeps its line, marked "not counted". The report
 gives the number of counted pairs out of the four scheduled and recommends the short request as a stand-in only
-when all four were counted and agreed. The extension questions (S2 and the B arms) run
+when all four were counted and agreed; with no counted pair it reports insufficient data. The extension questions (S2 and the B arms) run
 one trial per end point (13 h, 23 h), each on its own salt: the write(s), the read at 11 h, one terminal read. Each
 trial has a control on its own salt with the same writes and the terminal read alone, so no other request touches
 either entry before its terminal read.
@@ -354,7 +354,9 @@ reads (a read that missed and wrote the entry again counts as a write). That age
 table) when no write of the probe was observed, for example when the write failed or its response carried no
 `usage`. The report compares ages from the unrounded timestamps (`actual_ts`, `write_ts`) and rounds them only for
 display. A lifetime conclusion (S1, S8) leaves out reads of unknown age and the reads of a probe that was sent
-again after an interrupted attempt, and says which reads it left out; their rows and cost stay in the table.
+again after an interrupted attempt, and says which reads it left out; their rows and cost stay in the table. It says
+that no warm-up is needed within the minimum TTL only when a counted read inside the minimum hit and none missed,
+and gives the oldest such hit; with no counted read inside the minimum it says so and draws no conclusion.
 
 `--max-usd` (default 10; it must be a finite amount of 0 or more) stops the run, and `--smoke`, before the next
 request could take the estimated spend over
@@ -390,9 +392,11 @@ that hit was younger, one shared lifetime between the two ages explains both and
 reads with the same outcome count as agreeing only when their actual ages are within 0.25 h of each other; further
 apart, the pair keeps its line and is not counted (an entry may have lived past the younger age and not the older).
 "Did not match" needs a counted difference, "matched" needs all four pairs counted and agreeing, and anything else
-is reported as inconclusive; S6 says when a tail request neither read nor wrote the cache; S7 reports how many copies
+is reported as inconclusive; S6 says when a tail request neither read nor wrote the cache, and
+makes no claim about the prefix being billed again when no earlier write of it was observed; S7 reports how many copies
 succeeded and how many of those billed a write, including none, claims that the provider serialized the cold start
-only when every copy succeeded on a first attempt; when its parallel step was sent again after an interrupted
+only when every copy succeeded on a first attempt and every copy went out before any came back (each S7 record
+carries its own `sent_ts` and `done_ts`); when its parallel step was sent again after an interrupted
 attempt it says so (then it need not be a cold start) and gives the count without any inference. S8 lists the usage of the request above 272,000 input tokens and the
 documented tier it was estimated at. The header gives the run's date and time in UTC, the mode, and the versions
 of cag-mcp, `openai`, `mcp`, Python, uv and Claude Code. A dry-run report is marked as such; its numbers come from
@@ -459,7 +463,8 @@ is right. An accepted answer updates one shared adjudicated golden set: its veri
 sources, a question the golden set called unanswered becomes answerable, and an accepted abstention turns a question
 the golden set called answerable into an unanswered one. Every correction is logged with its
 reasoning in `adjudication.jsonl`; every row of every system is then scored again, so each metric is reported
-twice, against the original and the adjudicated golden set.
+twice, against the original and the adjudicated golden set. The report gives the number of corrections, of
+mismatches judged and of judge runs that gave no verdict (a failed judge corrects nothing).
 
 The overlay degradation run uses cag-mcp on `gpt-6-luna` with both overlay limits off. It applies the scripted
 edits plus whole-line rewrites until 0 / 5 / 10 / 25 / 50% of the selected bytes changed (the report shows the

@@ -709,8 +709,17 @@ def write_report(out: Path, corpus: Path, rows: list, overlay: list, systems: li
         )
     text += "\n" + chart(table, out / "accuracy.png") + "\n\n"
     corrections = load_jsonl(out / "adjudication.jsonl") if (out / "adjudication.jsonl").is_file() else []
+    judged = [r for r in rows if "judge" in r]
+    failed = sum(1 for r in judged if "error" in r["judge"])
     text += (
-        f"## Golden-set corrections\n\n{len(corrections)} corrections, logged with reasoning in adjudication.jsonl.\n\n"
+        f"## Golden-set corrections\n\n{len(corrections)} corrections, logged with reasoning in adjudication.jsonl. "
+        f"{len(judged)} mismatches went to the judge"
+        + (
+            f"; {failed} got no verdict (the judge failed), so the adjudicated golden set has no correction from them."
+            if failed
+            else "."
+        )
+        + "\n\n"
     )
     if overlay:
         text += (

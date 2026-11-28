@@ -54,8 +54,12 @@ git clone <this repository> ~/src/cag-mcp
 claude --plugin-dir ~/src/cag-mcp
 ```
 
-To install it permanently, add the directory to a local plugin marketplace (`claude plugin marketplace add`,
-then `claude plugin install cag-mcp@<marketplace>`). The plugin is not published to any marketplace.
+To install it permanently, list it in a local marketplace: a directory with its own
+`.claude-plugin/marketplace.json` (a `name`, an `owner` and a `plugins` entry `{"name": "cag-mcp", "source":
+"./cag-mcp"}` with the path relative to that directory), then `claude plugin marketplace add <that directory>` and
+`claude plugin install cag-mcp@<marketplace name>`. This repository ships only the plugin manifest, not a
+marketplace file; see [Create a marketplace](https://code.claude.com/docs/en/plugin-marketplaces.md). The plugin is not
+published to any marketplace.
 
 One server serves every project: there is no per-project install. The project is `CLAUDE_PROJECT_DIR` when set,
 else the working directory, raised to the git top level when inside a repository. Claude Code exports
@@ -207,8 +211,10 @@ byte), `manifest.json` (paths, content hashes and byte ranges in the prefix, the
   same snapshot, whichever checkout built it.
 - **Selection.** Inside git with `respect_gitignore = true`: tracked files that match `include` and not `exclude`,
   read from the working tree (a tracked file deleted from disk is treated as deleted). With
-  `respect_gitignore = false`, or outside git: files on disk by the same masks, skipping `.git`. A file that is a
-  symlink, or that lies under a symlinked directory, is skipped: it could lead outside the project. Files that are not valid UTF-8 are skipped and listed in `status`.
+  `respect_gitignore = false`, or outside git: files on disk by the same masks, skipping `.git` (a directory, or
+  the `.git` pointer file of a worktree). The server's own state (`<state_dir>/<repo-id>/`) is never selected, even
+  when `state_dir` lies inside the project and a mask such as `**/*` would match it. A file that is a
+  symlink, or that lies under a symlinked directory, is skipped: it could lead outside the project. Files that are not valid UTF-8 are skipped and listed in `status`, also when nothing else is selected.
 - **The overlay** is one cumulative difference between a snapshot and the files of the asking checkout, recomputed
   on every question from the manifest; there is no watcher. Per changed file a unified diff, or the whole new file
   when the diff is larger than `overlay.whole_file_percent` of it; new files whole; deleted files named as deleted.
@@ -333,17 +339,25 @@ request could take the estimated spend over
 the limit. The estimate is a worst case: the whole request (prefix, overlay, question) estimated at 3 bytes per
 token (a cautious choice of the harness, not a provider fact) and billed as a cache write at its TTL, the full
 output cap (`max_output_tokens = 16` on every research request), every parallel copy, and the long-prompt tier
-when the estimate is above 272,000 input tokens. A model without built-in prices is refused. `--scenarios S1,S7`
-runs a subset; `--model` picks the model.
+when the estimate is above 272,000 input tokens. A model without built-in prices is refused. Every research
+request is one transport attempt (the client is built with `max_retries = 0`, so the SDK never resends a request
+the guard did not reserve). A failed request that may have reached the provider, such as a timeout or a 5xx, is
+charged at its worst-case estimate, in the running spend and in its record, so a resume keeps the charge; only a
+4xx refusal counts as unbilled. `--scenarios S1,S7` runs a subset; `--model` picks the model.
 
 The report has a table per scenario (breakpoints, planned and actual time, hours after the write, result, input,
 cached, written and output tokens, estimated cost with its price tier) and states what was measured and what it
 implies for warm-up, derived from the records. A conclusion needs its controls: that a read extends an entry (S2,
-and the B arms of S3 and S4) is stated only when the earlier read hit and S1 reads of the same size, without a read
-in between, were observed past the minimum TTL and all missed; otherwise the report says the data is insufficient
-or that the result does not show it. S5 pairs each prewarm read with the S1 read of the same planned delay and
-shows both actual delays; S7 reports how many copies succeeded and how many of those billed a write, including
-none, and says when its parallel step was sent again after an interrupted attempt (then it need not be a cold start). S8 lists the usage of the request above 272,000 input tokens and the
+and the B arms of S3 and S4) is stated only when the read planned at 11 h hit and a later read of the original
+write (no read in between that missed and wrote the entry again) hit at an age A past the minimum TTL, while a
+control entry without a read in between had already missed at an age between the minimum TTL and A and no control
+hit at A or later. The controls have the same size and breakpoint topology: the S1 reads of 55k for S2, the long
+reads of the same scenario's A arm for S3 B and S4 B. A control that lived as long gives "does not show"; anything
+else is reported as observed and the extension as inconclusive, since an entry that simply lives longer than the
+minimum gives the same hits. S5 pairs each prewarm read with the S1 read of the same planned delay and
+shows both actual delays; S6 says when a tail request neither read nor wrote the cache; S7 reports how many copies
+succeeded and how many of those billed a write, including none, claims that the provider serialized the cold start
+only when every copy succeeded, and says when its parallel step was sent again after an interrupted attempt (then it need not be a cold start). S8 lists the usage of the request above 272,000 input tokens and the
 documented tier it was estimated at. The header gives the run's date and time in UTC, the mode, and the versions
 of cag-mcp, `openai`, `mcp`, Python, uv and Claude Code. A dry-run report is marked as such; its numbers come from
 the fake client and are not provider data.
@@ -372,17 +386,19 @@ The questions file is JSONL: `id`, `type` (`direct`, `paraphrased`, `multi`, `un
 `tests/fixtures/bench/` show both formats.
 
 The corpus is never modified in place. Every system works on a temporary copy that holds only the selected regular
-files: no symlinks, no `.git`, no `.claude/` directory at any depth and no `.cag-mcp.toml`, even under a mask such
-as `**/*`. The harness writes its own `.cag-mcp.toml` into the copy and excludes it from the corpus, so it never
-becomes measured input. Edits and padding are refused for any path that is not a selected regular file of that copy.
+files: no symlinks, no `.git` directory or worktree pointer file, no `.claude/` directory at any depth and no
+`.cag-mcp.toml`, even under a mask such as `**/*`. The harness writes its own `.cag-mcp.toml` into the copy cag-mcp
+answers from and excludes it from the corpus, so it never becomes measured input. The Claude callers get a second
+clean copy of the same selected files, so they never see that generated file either. Edits and padding are refused for any path that is not a selected regular file of that copy.
 
 Both Claude callers (the grep agent and the judge) run read-only:
 `claude -p --model <id> --output-format json --json-schema <schema> --restricted --safe-mode --tools Read,Grep,Glob
 --permission-mode dontAsk --strict-mcp-config --disallowedTools 'mcp__*' --no-session-persistence`, with the prompt
-on stdin and the copy as the working directory. `--restricted` (Claude Code v2.1.248 or later) confines the built-in
+on stdin and the clean copy as the working directory. `--restricted` (Claude Code v2.1.248 or later) confines the built-in
 file tools to the working directory and loads only managed settings, so no user, project or local settings (and no
 pre-approved permission rules from them) apply. `--safe-mode` disables hooks, CLAUDE.md, skills, plugins, MCP
-servers, custom commands and agents, while authentication works as usual. `--tools` leaves only those three
+servers, custom commands and agents, while authentication works as usual, with one exception: hooks configured by
+managed (organization) policy still run. `--tools` leaves only those three
 built-in tools, `dontAsk` denies every call that would ask for permission, and no MCP server or tool is available.
 Managed (organization) policy still applies, as Claude Code documents for both modes. The reply is read from the
 `structured_output` field of the JSON envelope and checked against its schema (the answer needs a string `answer`,
@@ -393,7 +409,7 @@ as an error, never as an answer or a verdict.
 Per system and question the harness records whether an expected file was cited, whether the cited lines overlap the
 expected ones, the time to answer, tokens by kind and the cost, priced per request (including the long-prompt rate
 above 272,000 input tokens). The naive baseline's cost includes its embeddings, priced at the rate of the
-`text-embedding-3-small` model page; the index is embedded once, within its first question. A failed row counts as
+`text-embedding-3-small` model page; the index is embedded once, within its first question, and kept only when every batch succeeded (after a failed batch the next question builds it again). A failed row counts as
 wrong and is left out of time, tokens and cost, so a broken system never looks fast or cheap. The grep agent's cost
 is the one `claude -p` reports. The benchmark has no spend guard of its own.
 

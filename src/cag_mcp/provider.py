@@ -28,6 +28,9 @@ TTL_SECONDS = {"30m": 30 * 60, "12h": 12 * 3600}
 LONG_PROMPT_THRESHOLD = 272_000
 LONG_PROMPT_MULTIPLIERS = (2.0, 1.5)
 MIN_CACHEABLE_TOKENS = 1024
+EMBEDDING_MODEL = "text-embedding-3-small"
+# USD per 1M tokens, from the text-embedding-3-small model page (checked 2026-11-28).
+EMBEDDING_PRICES = {"text-embedding-3-small": 0.02}
 
 ANSWER_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -173,6 +176,20 @@ def usage_of(response: Any) -> Usage:
         written_12h=writes.ttl_12h_tokens if writes else 0,
         output=u.output_tokens,
     )
+
+
+def embed(client: Any, texts: list[str], model: str = EMBEDDING_MODEL, api_key: str | None = None) -> tuple:
+    """One Embeddings API call: (vectors in input order, billed input tokens)."""
+    try:
+        r = client.embeddings.create(model=model, input=texts)
+    except openai.OpenAIError as e:
+        raise ProviderError(redact(f"provider error: {e}", api_key)) from None
+    return [d.embedding for d in r.data], r.usage.prompt_tokens
+
+
+def embedding_cost_usd(tokens: int, model: str = EMBEDDING_MODEL) -> float | None:
+    price = EMBEDDING_PRICES.get(model)
+    return None if price is None else tokens * price / 1_000_000
 
 
 def parse_answer(response: Any) -> dict[str, Any]:

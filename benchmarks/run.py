@@ -44,7 +44,6 @@ HERE = Path(__file__).resolve().parent
 ANSWER_MODELS = ("gpt-6-luna", "gpt-6.1-terra")
 CLAUDE_MODELS = {"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-5"}
 JUDGE_MODEL = "claude-opus-5-5"
-EMBEDDING_MODEL = "text-embedding-3-small"
 SYSTEMS = (
     [f"cag:{m}" for m in ANSWER_MODELS]
     + ["naive-vector:gpt-6-luna", "full-nocache:gpt-6-luna"]
@@ -53,8 +52,6 @@ SYSTEMS = (
 LABELS = {"naive-vector:gpt-6-luna": "naive vector baseline (gpt-6-luna)"}
 OVERLAY_LEVELS = (0, 5, 10, 25, 50)
 QUESTION_TYPES = ("direct", "paraphrased", "multi", "unanswered")
-# USD per 1M tokens, from the text-embedding-3-small model page (checked 2026-11-28).
-EMBEDDING_PRICE = 0.02
 CITE_PROMPT = (
     "Answer the question from the documentation in the current directory, briefly. Each citation's path is "
     "relative to the current directory and its quote is a short verbatim excerpt of that file. Set answered to "
@@ -233,20 +230,19 @@ class Systems:
                     self._chunks.append({"path": path, "text": "\n".join(lines[i : i + lines_per_chunk])})
             for i in range(0, len(self._chunks), 256):
                 batch = self._chunks[i : i + 256]
-                r = self.client.embeddings.create(model=EMBEDDING_MODEL, input=[c["text"] or " " for c in batch])
-                embed_tokens += r.usage.prompt_tokens
-                for c, d in zip(batch, r.data, strict=True):
-                    c["vec"] = d.embedding
-        r = self.client.embeddings.create(model=EMBEDDING_MODEL, input=[question])
-        embed_tokens += r.usage.prompt_tokens
-        qv = r.data[0].embedding
+                vecs, n = provider.embed(self.client, [c["text"] or " " for c in batch], api_key=self.key)
+                embed_tokens += n
+                for c, v in zip(batch, vecs, strict=True):
+                    c["vec"] = v
+        (qv,), n = provider.embed(self.client, [question], api_key=self.key)
+        embed_tokens += n
         top = sorted(self._chunks, key=lambda c: -_cosine(qv, c["vec"]))[:k]
         prefix = "Excerpts of the documentation follow; cite the file paths given.\n" + "".join(
             f'<file path="{c["path"]}">\n{c["text"]}\n</file>\n' for c in top
         )
         result = self._answer_with(model, prefix, question, {"embedding": embed_tokens})
-        embed_cost = embed_tokens * EMBEDDING_PRICE / 1_000_000
-        cost = None if result["cost_usd"] is None else result["cost_usd"] + embed_cost
+        embed_cost = provider.embedding_cost_usd(embed_tokens)
+        cost = None if None in (result["cost_usd"], embed_cost) else result["cost_usd"] + embed_cost
         return result | {"cost_usd": cost, "embedding_cost_usd": embed_cost}
 
     def _grep(self, which: str, question: str) -> dict[str, Any]:
@@ -621,7 +617,7 @@ def write_report(out: Path, corpus: Path, rows: list, overlay: list, systems: li
             "Answering models": ", ".join(ANSWER_MODELS),
             "Grep agent models": ", ".join(CLAUDE_MODELS.values()),
             "Judge model": JUDGE_MODEL,
-            "Embedding model": EMBEDDING_MODEL,
+            "Embedding model": provider.EMBEDDING_MODEL,
         },
     )
     text += (

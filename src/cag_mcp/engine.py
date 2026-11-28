@@ -208,7 +208,8 @@ class Engine:
     # --- tools -------------------------------------------------------------------------------------------------
 
     def answer(self, question: str, corpus: str = "default") -> dict[str, Any] | None:
-        """The answer, `answered`, resolved citations and the request's usage; None without a project file."""
+        """The answer, `answered`, resolved citations and the request's usage (None when the response carried
+        none); None without a project file."""
         cfg = self._config()
         if cfg is None:
             return None
@@ -230,12 +231,12 @@ class Engine:
         if (est := _tokens(provider.request_bytes(request), snap.ledger().ratio())) > s.max_input_tokens:
             raise CorpusError(f"the request is about {est:,} tokens, over max_input_tokens ({s.max_input_tokens:,})")
         response = self._send(s, snap, request)
-        usage = provider.usage_of(response)
-        cost = provider.cost_usd(usage, provider.prices_for(s.model, s.prices), s.cache_ttl)
+        usage = provider.usage_of(response) if provider.usage_known(response) else None  # None: billing unknown
+        cost = None if usage is None else provider.cost_usd(usage, provider.prices_for(s.model, s.prices), s.cache_ttl)
         try:
             answer = provider.parse_answer(response)
         except ProviderError as e:
-            e.usage, e.cost_usd = usage, cost  # the request was billed although its answer is unusable
+            e.usage, e.cost_usd = usage, cost  # the request was answered, so billed, although its answer is unusable
             raise
         return answer | {
             "citations": citations.resolve(answer["citations"], lambda path: self._read_cited(path, sel)),

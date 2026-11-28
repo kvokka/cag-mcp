@@ -650,7 +650,7 @@ def test_padding_keeps_a_multiline_fact_whole_and_a_citation_of_it_overlaps(tmp_
 def test_an_overlay_level_whose_expected_fact_is_missing_is_refused(tmp_path: Path):
     edit = bench.load_jsonl(FIXTURE / "edits.jsonl")[0] | {"anchor": "Widget requires Python 4."}
     client = bench.BenchClient()
-    with pytest.raises(SystemExit, match="is not in docs/install.md at the 5% level"):
+    with pytest.raises(SystemExit, match="anchor `Widget requires Python 4.` is not part of its `new` text"):
         bench.run_overlay(tmp_path, FIXTURE / "corpus", ["**/*.md"], [edit], tmp_path, client, "")
     assert client.calls == []  # every level is checked before the first request
 
@@ -745,3 +745,91 @@ def test_an_answerability_only_correction_is_logged_and_counted_as_a_change(tmp_
     assert rec["outcome"] == "changed" and rec["added"] == [] and rec["reasoning"] == "the operator is documented"
     report = bench.write_report(tmp_path, tmp_path, [row], [], ["a"], True).read_text()
     assert "1 accepted answers are logged with reasoning in adjudication.jsonl: 1 changed the golden set" in report
+
+
+def test_input_files_at_artifact_paths_are_refused_before_cleanup(tmp_path: Path):
+    out = tmp_path / "results"
+    out.mkdir()
+    edits, questions = out / "overlay.jsonl", out / "results.jsonl"
+    shutil.copy(FIXTURE / "edits.jsonl", edits)
+    shutil.copy(FIXTURE / "questions.jsonl", questions)
+    base = ["--corpus", str(FIXTURE / "corpus"), "--dry-run", "--out", str(out)]
+    with pytest.raises(SystemExit, match="--edits .* is a file this run writes"):
+        bench.main(base + ["--questions", str(FIXTURE / "questions.jsonl"), "--edits", str(edits)])
+    with pytest.raises(SystemExit, match="--questions .* is a file this run writes"):
+        bench.main(base + ["--questions", str(out / "sub" / ".." / "results.jsonl")])
+    assert edits.read_bytes() == (FIXTURE / "edits.jsonl").read_bytes()
+    assert questions.read_bytes() == (FIXTURE / "questions.jsonl").read_bytes()
+    assert sorted(p.name for p in out.iterdir()) == ["overlay.jsonl", "results.jsonl"]  # no system was asked
+
+
+def no_judge(args, cwd, prompt):
+    raise bench.ClaudeError("no judge in this test")
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        (0, json.dumps(ENVELOPE)),  # no structured_output
+        (1, json.dumps(ENVELOPE | {"is_error": True, "subtype": "error_during_execution"})),
+    ],
+    ids=["no-structured-output", "error-envelope"],
+)
+def test_a_billed_failed_grep_reply_keeps_its_usage(tmp_path: Path, monkeypatch, failure):
+    sys_ = _systems(tmp_path)
+    billed = {"usage": {"input_tokens": 400, "output_tokens": 20}, "total_cost_usd": 0.002}
+    answer = {"answer": "3.12", "answered": True, "citations": []}
+    code, stdout = failure
+    first = json.loads(stdout) | billed
+    run = FakeRun((code, json.dumps(first), ""), (0, json.dumps(ENVELOPE | {"structured_output": answer}), ""))
+    monkeypatch.setattr(bench.subprocess, "run", run)
+    q = {"id": "q", "type": "direct", "question": "Which Python version does Widget require?", "expected": []}
+    bad, good = bench.run_questions(sys_, ["grep:haiku"], [q, q | {"id": "q2"}], tmp_path, no_judge)
+    assert "error" in bad and bad["billing_complete"] and bad["cost_usd"] == 0.002
+    assert bad["tokens"] == {"uncached": 400, "cached": 0, "written": 0, "output": 20}
+    (t,) = bench.summary([bad, good], ["grep:haiku"])
+    assert t["tokens"]["uncached"] == 412 and t["cost_usd"] == pytest.approx(0.0143)
+    assert not t["cost_partial"] and t["median_seconds"] == good["seconds"]
+
+
+@pytest.mark.parametrize("system", ["cag:gpt-6-luna", "full-nocache:gpt-6-luna"])
+def test_a_failed_response_without_usage_makes_the_cost_a_known_subtotal(tmp_path: Path, system: str):
+    from types import SimpleNamespace
+
+    sys_ = _systems(tmp_path)
+    healthy, sent = sys_.client.responses.create, []
+
+    def no_usage_once(**request):
+        sent.append(request)
+        if len(sent) == 1:  # answered, so billed, but neither its usage nor its answer came back
+            return SimpleNamespace(id="resp_x", output_text="", usage=None)
+        return healthy(**request)
+
+    sys_.client.responses = type("R", (), {"create": staticmethod(no_usage_once)})()
+    q = {"id": "q", "type": "direct", "question": "Which Python version does Widget require?", "expected": []}
+    bad, good = bench.run_questions(sys_, [system], [q, q | {"id": "q2"}], tmp_path, no_judge)
+    assert "error" in bad and bad["billing_complete"] is False and "tokens" not in bad and "cost_usd" not in bad
+    (t,) = bench.summary([bad, good], [system])
+    assert t["cost_partial"] and t["cost_usd"] == pytest.approx(good["cost_usd"], abs=1e-6)
+    assert t["tokens"]["uncached"] == good["tokens"]["uncached"] and t["median_seconds"] == good["seconds"]
+    report = bench.write_report(tmp_path, tmp_path, [bad, good], [], [system], True).read_text()
+    assert f"| {t['cost_usd']:.4f} (known subtotal) |" in report
+
+
+def test_an_anchor_outside_the_replacement_is_refused_before_any_request(tmp_path: Path):
+    corpus = tmp_path / "corpus"
+    (corpus / "docs").mkdir(parents=True)
+    filler = "".join(f"Filler line {i} of the limits page.\n" for i in range(40))
+    (corpus / "docs/limits.md").write_text("# Limits\n\nPolicy limit is 10. Legacy limit is 200.\n" + filler)
+    edit = {"id": "e", "path": "docs/limits.md", "old": "Policy limit is 10.", "new": "Policy limit is 12."}
+    edit |= {"question": "What is the policy limit?", "anchor": "Legacy limit is 200."}  # same line, untouched
+    work = tmp_path / "work"
+    work.mkdir()
+    root = bench.copy_corpus(corpus, work, ["**/*.md"])
+    files = bench.select(root, ("**/*.md",), (), False).files
+    with pytest.raises(SystemExit, match="anchor `Legacy limit is 200.` is not part of its `new` text"):
+        bench.apply_edits(root, files, [edit], 5)
+    client = bench.BenchClient()
+    with pytest.raises(SystemExit, match="is not part of its `new` text"):
+        bench.run_overlay(tmp_path / "w2", corpus, ["**/*.md"], [edit], tmp_path, client, "")
+    assert client.calls == []

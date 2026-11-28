@@ -474,10 +474,12 @@ whatever it quotes, and on a question the golden set calls unanswered both mean 
 above 272,000 input tokens). The naive baseline's cost includes its embeddings, priced at the rate of the
 `text-embedding-3-small` model page; the index is embedded once, within its first question, and kept only when every batch succeeded (after a failed batch the next question builds it again). A failed row counts as
 wrong and is left out of time; its tokens and cost count only what it is known to have billed: the usage of a
-request whose answer was unusable (a malformed or empty structured answer, on every OpenAI system) and the embeddings
-a naive-baseline row billed before it failed (the index it built is reused by the next question, so its cost stays in
-the comparison). When a failed request's billing is unknown (a connection error, a server error, a failed `claude -p`
-run), the cost is marked `known subtotal`; a provider refusal (4xx) counts as unbilled. A system with no known cost
+request whose answer was unusable (a malformed or empty structured answer on every OpenAI system, and on the grep
+agent a reply without valid structured output or an error envelope that carries `usage`, also when `claude -p` exits
+non-zero) and the embeddings a naive-baseline row billed before it failed (the index it built is reused by the next
+question, so its cost stays in the comparison). When a row's billing is unknown (a connection error, a server error,
+a failed `claude -p` run without an envelope, or any response that carries no usage, which is recorded as unknown and
+never as zero), the cost is marked `known subtotal`; a provider refusal (4xx) counts as unbilled. A system with no known cost
 shows `tokens only`, so a broken system never looks fast or cheap. The grep agent's cost
 is the one `claude -p` reports. The benchmark has no spend guard of its own.
 
@@ -501,18 +503,20 @@ measured share), asks about the changed facts and reports accuracy and citation 
 citations as the mean of the per-answer ratios). Each edit replaces the first occurrence of its `old` text, and the
 harness tracks the lines of that replacement: padding never touches them, also when the fact spans several lines.
 Every expected fact (the `old` text at level 0, `anchor` above it) must resolve, as a citation of it would, to the
-lines the edit replaced; when it is missing, or an earlier copy of the same text in the file comes first, the run
+lines the edit replaced. Above level 0 the `anchor` must also be part of the edit's `new` text (whitespace
+normalized), so text that merely shares a line with the replacement is refused; when it is missing, or an earlier copy of the same text in the file comes first, the run
 stops with the edit's id. All levels are checked before the first request. There is no
 warm-up call: the snapshot and cache written by the measured questions (or by level 0's own questions) are the base,
 and every later level should answer from that snapshot with the edits in the overlay. The harness checks it: level 0
 must succeed on one snapshot that wrote or read the provider cache, and a later row counts as measured only when it
-answered from that snapshot, sent an overlay and read the cache. The report gives the count per level, computes
+answered from that snapshot, sent an overlay and read the cache (a response without usage proves neither). The report gives the count per level, computes
 an edited level's file hit, lines overlap and verified citations from its measured rows only (`n/a` when there are
 none; `overlay.jsonl` keeps every row) and says plainly when the run could not measure cached overlays, for example when level 0 failed or the corpus is below the
 provider's cache minimum.
 
 Results go to `benchmarks/results/<UTC date>/` or `--out`, which must lie outside the corpus (the harness refuses it
-before it writes anything). A run first deletes the files an earlier run left in that directory under the names
+before it writes anything). A `--questions` or `--edits` file at one of the artifact paths below is refused the same
+way, before anything is deleted or asked. A run first deletes the files an earlier run left in that directory under the names
 below, so it never holds a mix of two runs: `results.jsonl`, `adjudication.jsonl`, `overlay.jsonl`, a generated
 `REPORT.md` (header: date and time in UTC, the commits of cag-mcp and of the corpus, model ids, versions of
 `openai`, `mcp`, Python, uv and Claude Code) and `accuracy.png` when matplotlib is installed (`--group charts`).

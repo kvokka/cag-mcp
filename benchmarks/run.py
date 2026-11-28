@@ -163,6 +163,24 @@ def _usage_dict(u: provider.Usage) -> dict[str, int]:
     return {"uncached": u.uncached, "cached": u.cached, "written": u.written, "output": u.output}
 
 
+def _billing(usage: provider.Usage | None, cost: float | None) -> dict[str, Any]:
+    """A request's billing for its row; `billing_complete` is false when the response carried no usage."""
+    if usage is None:
+        return {"billing_complete": False}
+    return {"tokens": _usage_dict(usage), "cost_usd": cost, "billing_complete": True}
+
+
+def _with_embeddings(billing: dict[str, Any], tokens: int) -> dict[str, Any]:
+    """A naive-baseline row's billing plus the embeddings it paid for; with no generation billing, theirs alone."""
+    cost = provider.embedding_cost_usd(tokens)
+    gen = billing.get("cost_usd", 0.0)
+    return billing | {
+        "tokens": billing.get("tokens", {}) | {"embedding": tokens},
+        "cost_usd": None if None in (gen, cost) else gen + cost,
+        "embedding_cost_usd": cost,
+    }
+
+
 class Systems:
     def __init__(
         self, workdir: Path, corpus: Path, include: list[str], client: Any, claude: ClaudeRunner | None, key: str
@@ -207,18 +225,14 @@ class Systems:
         try:
             r = self.engine(model).answer(question)
         except provider.ProviderError as e:
-            if hasattr(e, "usage"):  # billed, but the answer was unusable
-                e.incurred = {"tokens": _usage_dict(e.usage), "cost_usd": e.cost_usd, "billing_complete": True}
+            if hasattr(e, "usage"):  # the request was answered, but its answer was unusable
+                e.incurred = _billing(e.usage, e.cost_usd)
             raise
-        return {
-            "answer": r["answer"],
-            "answered": r["answered"],
-            "citations": r["citations"],
-            "tokens": _usage_dict(r["usage"]),
-            "cost_usd": r["cost_usd"],
-        }
+        return {"answer": r["answer"], "answered": r["answered"], "citations": r["citations"]} | _billing(
+            r["usage"], r["cost_usd"]
+        )
 
-    def _answer_with(self, model: str, prefix: str, question: str, extra: dict[str, int] | None = None) -> dict:
+    def _answer_with(self, model: str, prefix: str, question: str) -> dict:
         request = provider.build_request(
             model=model,
             prefix=prefix,
@@ -228,15 +242,13 @@ class Systems:
             cache=False,
         )
         response = provider.create(self.client, request, self.key)
-        usage = provider.usage_of(response)
-        billed = {
-            "tokens": _usage_dict(usage) | (extra or {}),
-            "cost_usd": provider.cost_usd(usage, provider.prices_for(model), "30m"),  # priced per request
-        }
+        usage = provider.usage_of(response) if provider.usage_known(response) else None
+        cost = None if usage is None else provider.cost_usd(usage, provider.prices_for(model), "30m")  # per request
+        billed = _billing(usage, cost)
         try:
             answer = provider.parse_answer(response)
-        except provider.ProviderError as e:  # billed, but the answer was unusable
-            e.incurred = billed | {"billing_complete": True}
+        except provider.ProviderError as e:  # answered, but the answer was unusable
+            e.incurred = billed
             raise
         return {
             "answer": answer["answer"],
@@ -270,27 +282,24 @@ class Systems:
             prefix = "Excerpts of the documentation follow; cite the file paths given.\n" + "".join(
                 file_block(c["path"], c["text"]) for c in top
             )
-            result = self._answer_with(model, prefix, question, {"embedding": embed_tokens})
+            result = self._answer_with(model, prefix, question)
         except Exception as e:  # the index outlives a failure: its row keeps the embeddings billed so far
-            gen = getattr(e, "incurred", None)  # the generation's own usage, when it was billed
+            gen = getattr(e, "incurred", None)  # the generation's own billing, when its response came back
             if gen or embed_tokens:
-                gen = gen or {"tokens": {}, "cost_usd": 0.0}
-                cost = provider.embedding_cost_usd(embed_tokens)
-                e.incurred = gen | {
-                    "tokens": gen["tokens"] | {"embedding": embed_tokens},
-                    "cost_usd": None if None in (gen["cost_usd"], cost) else gen["cost_usd"] + cost,
-                    "embedding_cost_usd": cost,
-                }
+                e.incurred = _with_embeddings(gen or {}, embed_tokens)
             raise
-        embed_cost = provider.embedding_cost_usd(embed_tokens)
-        cost = None if None in (result["cost_usd"], embed_cost) else result["cost_usd"] + embed_cost
-        return result | {"cost_usd": cost, "embedding_cost_usd": embed_cost}
+        return _with_embeddings(result, embed_tokens)
 
     def _grep(self, which: str, question: str) -> dict[str, Any]:
         out = self.claude(
             claude_args(CLAUDE_MODELS[which], provider.ANSWER_SCHEMA), self.claude_dir, CITE_PROMPT + question
         )
-        answer = structured(out)
+        billing = claude_billing(out)
+        try:
+            answer = structured(out)
+        except ClaudeError as e:  # a reply with an error can still carry what it billed
+            e.incurred = billing
+            raise
         cites = answer.get("citations")
         if not (
             isinstance(answer.get("answer"), str)
@@ -301,8 +310,9 @@ class Systems:
                 for c in cites
             )
         ):
-            raise ClaudeError("the grep agent's structured output does not match the answer schema")
-        usage = out.get("usage") or {}
+            e = ClaudeError("the grep agent's structured output does not match the answer schema")
+            e.incurred = billing
+            raise e
         return {
             "answer": answer["answer"],
             "answered": answer["answered"],
@@ -310,14 +320,7 @@ class Systems:
             "citations": citations.resolve(
                 [{"path": attr(c["path"]), "quote": c["quote"]} for c in cites], self.files.get
             ),
-            "tokens": {
-                "uncached": usage.get("input_tokens", 0),
-                "cached": usage.get("cache_read_input_tokens", 0),
-                "written": usage.get("cache_creation_input_tokens", 0),
-                "output": usage.get("output_tokens", 0),
-            },
-            "cost_usd": out.get("total_cost_usd"),
-        }
+        } | billing
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
@@ -349,6 +352,20 @@ def claude_args(model: str, schema: dict[str, Any]) -> list[str]:
     ]
 
 
+def claude_billing(envelope: dict[str, Any]) -> dict[str, Any]:
+    """What a `claude -p` reply billed, for its row: unknown (`billing_complete` false) without its usage."""
+    usage = envelope.get("usage")
+    if not isinstance(usage, dict):
+        return {"billing_complete": False}
+    tokens = {
+        "uncached": usage.get("input_tokens", 0),
+        "cached": usage.get("cache_read_input_tokens", 0),
+        "written": usage.get("cache_creation_input_tokens", 0),
+        "output": usage.get("output_tokens", 0),
+    }
+    return {"tokens": tokens, "cost_usd": envelope.get("total_cost_usd"), "billing_complete": True}
+
+
 def structured(envelope: dict[str, Any]) -> dict[str, Any]:
     """The schema-validated reply of a `--output-format json --json-schema` run."""
     if envelope.get("is_error") or envelope.get("subtype", "success") != "success":
@@ -364,12 +381,16 @@ def real_claude(args: list[str], cwd: Path, prompt: str) -> dict[str, Any]:
         out = subprocess.run(args, cwd=cwd, input=prompt, capture_output=True, text=True, timeout=900, check=False)
     except (FileNotFoundError, subprocess.TimeoutExpired) as e:
         raise ClaudeError(f"claude did not run: {e}") from None
-    if out.returncode != 0:
-        raise ClaudeError(f"claude exited with {out.returncode}: {(out.stderr or out.stdout)[-500:]}")
     try:
         envelope = json.loads(out.stdout)
     except ValueError:
-        raise ClaudeError(f"claude printed no JSON: {out.stdout[-500:]}") from None
+        envelope = None
+    if out.returncode != 0:
+        if isinstance(envelope, dict) and envelope.get("type") == "result":  # an error reply: structured() refuses it
+            return envelope | {"is_error": True}  # and its billing stays readable
+        raise ClaudeError(f"claude exited with {out.returncode}: {(out.stderr or out.stdout)[-500:]}")
+    if envelope is None:
+        raise ClaudeError(f"claude printed no JSON: {out.stdout[-500:]}")
     if not isinstance(envelope, dict):
         raise ClaudeError("claude printed JSON that is not an object")
     return envelope
@@ -590,6 +611,8 @@ def apply_edits(root: Path, files: dict[str, str], edits: list[dict], level: int
         if at < 0:
             raise SystemExit(f"edit {e['id']}: `old` text not found in {path}")
         fact = e["new"] if level else e["old"]
+        if level and " ".join(e["anchor"].split()) not in " ".join(e["new"].split()):
+            raise SystemExit(f"edit {e['id']}: its anchor `{e['anchor']}` is not part of its `new` text")
         delta = len(fact) - len(e["old"])
         for k, (p, s, end) in spans.items():
             if p != path or end <= at:
@@ -674,11 +697,10 @@ def run_overlay(
                     "seconds": round(time.monotonic() - started, 3),
                     "snapshot": r["snapshot"],
                     "overlay_bytes": r["overlay_bytes"],
-                    "tokens": _usage_dict(r["usage"]),
-                    "cost_usd": r["cost_usd"],
                     "answer": r["answer"],
                     "citations": r["citations"],
                 }
+                | _billing(r["usage"], r["cost_usd"])
                 | score(q, r, expected_ranges(q, files))
             )
     check_overlay(rows)
@@ -700,7 +722,9 @@ def check_overlay(rows: list[dict]) -> list[str]:
         problems.append("a level-0 request failed, so there is no measured base")
     if len({r["snapshot"] for r in ok0}) > 1:
         problems.append("level 0 answered from several snapshots")
-    if ok0 and not any(r["tokens"]["cached"] or r["tokens"]["written"] for r in ok0):
+    if any("tokens" not in r for r in ok0):
+        problems.append("a level-0 response carried no usage, so its cache effect is unknown")
+    elif ok0 and not any(r["tokens"]["cached"] or r["tokens"]["written"] for r in ok0):
         problems.append(
             "level 0 neither wrote nor read the provider cache (is the corpus below the provider's cache minimum?)"
         )
@@ -718,7 +742,9 @@ def check_overlay(rows: list[dict]) -> list[str]:
                 why.append("answered from another snapshot than the level-0 base")
             if not r["overlay_bytes"]:
                 why.append("no overlay was sent")
-            if not r["tokens"]["cached"]:
+            if "tokens" not in r:
+                why.append("the response carried no usage, so its cache read is unknown")
+            elif not r["tokens"]["cached"]:
                 why.append("nothing was read from the provider cache")
         r["overlay_measured"] = not why
         r.pop("not_measured", None)
@@ -739,14 +765,14 @@ TOKEN_COLUMNS = ("uncached", "cached", "written", "output", "embedding")
 
 def summary(rows: list[dict], systems: list[str]) -> list[dict]:
     """Accuracy over every row (a failed row is wrong); time over the rows that succeeded; tokens and cost over the
-    rows that succeeded plus the usage a failed row is known to have billed (a malformed answer's request, the naive
-    baseline's embeddings). `cost_partial`: some failed row's billing is unknown, so the cost is a known subtotal."""
+    usage every row is known to have billed (a failed row's too: a malformed answer's request, the naive baseline's
+    embeddings). `cost_partial`: some row's billing is unknown (a failed request, or a response without usage), so
+    the cost is a known subtotal."""
     out = []
     for system in systems:
         rs = [r for r in rows if r["system"] == system]
         ok = [r for r in rs if "error" not in r]
-        failed = [r for r in rs if "error" in r]
-        costs = [r.get("cost_usd") for r in ok] + [r["cost_usd"] for r in failed if "cost_usd" in r]
+        costs = [r["cost_usd"] for r in rs if "cost_usd" in r]  # a row whose billing is unknown carries none
         out.append(
             {
                 "system": LABELS.get(system, system),
@@ -760,7 +786,7 @@ def summary(rows: list[dict], systems: list[str]) -> list[dict]:
                 "median_seconds": statistics.median(r["seconds"] for r in ok) if ok else None,
                 "tokens": {k: sum(r.get("tokens", {}).get(k, 0) for r in rs) for k in TOKEN_COLUMNS},
                 "cost_usd": None if not costs or None in costs else round(sum(costs), 6),
-                "cost_partial": any(not r.get("billing_complete") for r in failed),
+                "cost_partial": any(not r.get("billing_complete", "error" not in r) for r in rs),
             }
         )
     return out
@@ -888,8 +914,14 @@ def main(argv: list[str] | None = None) -> int:
     systems = args.systems.split(",")
     if unknown := set(systems) - set(SYSTEMS):
         raise SystemExit(f"unknown systems: {sorted(unknown)}")
+    out = args.out or HERE / "results" / datetime.now(UTC).strftime("%Y-%m-%d")
+    reserved = {(out / name).resolve() for name in ARTIFACTS}  # removed and rewritten by this run
+    for flag, path in (("--questions", args.questions), ("--edits", args.edits)):
+        if path and path.resolve() in reserved:
+            raise SystemExit(f"{flag} {path} is a file this run writes in {out}; move it or choose another --out")
     questions = load_jsonl(args.questions)
     validate_questions(questions)
+    edits = load_jsonl(args.edits) if args.edits else []
     include = args.include.split(",")
     if args.dry_run:
         client, claude, key = BenchClient(), fake_claude, ""
@@ -897,7 +929,6 @@ def main(argv: list[str] | None = None) -> int:
         key = os.environ.get("CAG_MCP_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
         url = os.environ.get("CAG_MCP_URL", "https://api.openai.com/v1")
         client, claude = provider.make_client("openai", key, url), real_claude
-    out = args.out or HERE / "results" / datetime.now(UTC).strftime("%Y-%m-%d")
     if out.resolve().is_relative_to(args.corpus.resolve()):  # the artifacts would become part of the corpus
         raise SystemExit(f"--out {out} is inside the corpus {args.corpus}; choose a directory outside it")
     out.mkdir(parents=True, exist_ok=True)
@@ -910,7 +941,6 @@ def main(argv: list[str] | None = None) -> int:
         rows = run_questions(sys_, systems, questions, out, claude)
         with (out / "results.jsonl").open("w") as f:  # rewritten with the adjudicated scores
             f.writelines(json.dumps(r, default=str) + "\n" for r in rows)
-        edits = load_jsonl(args.edits) if args.edits else []
         overlay = run_overlay(work, args.corpus, include, edits, out, client, key) if edits else []
     report = write_report(out, args.corpus, rows, overlay, systems, args.dry_run)
     print(f"report: {report}")

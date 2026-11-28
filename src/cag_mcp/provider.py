@@ -165,6 +165,11 @@ def create(client: Any, request: dict[str, Any], api_key: str | None = None) -> 
         raise ProviderError(redact(f"provider error: {e}", api_key)) from None
 
 
+def usage_known(response: Any) -> bool:
+    """False for a response without usage: what it billed is unknown, not zero."""
+    return getattr(response, "usage", None) is not None
+
+
 def usage_of(response: Any) -> Usage:
     u = getattr(response, "usage", None)
     if u is None:

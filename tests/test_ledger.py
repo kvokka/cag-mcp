@@ -160,3 +160,14 @@ def test_a_first_read_of_an_entry_written_elsewhere_counts_as_alive(tmp_path: Pa
     snap = store.build(tmp_path / "c", {"a.md": "a\n"}, "m", "30m", now=0.0)
     lg = snap.record(Usage(input=2000, cached=2000), False, "30m", 8000, now=60.0)
     assert lg.last_write == 60.0 and lg.alive(61.0, False)
+
+
+def test_writes_without_the_ttl_split_are_billed_at_their_own_request_ttl(engine):
+    """Two unsplit 10,000-token Luna writes, 30m then 12h: 10,000 x 0.10 x (1.25 + 2.5) / 1M = $0.00375."""
+    engine.rebuild()
+    s = engine._config().corpora["default"]
+    (snap,) = store.snapshots(store.corpus_dir(s.state_dir, engine.project_root, "default"))
+    snap.record(Usage(input=10_000, written=10_000), False, "30m", 40_000, now=1.0)
+    lg = snap.record(Usage(input=10_000, written=10_000), False, "12h", 40_000, now=2.0)
+    assert (lg.tokens["written_30m"], lg.tokens["written_12h"], lg.ttl) == (10_000, 10_000, "12h")
+    assert "estimated cost $0.0037" in engine.status()  # 0.00375 in binary floating point; $0.0050 before

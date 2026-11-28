@@ -178,3 +178,53 @@ def test_an_expired_snapshot_with_the_same_files_is_reused_without_rendering(eng
     monkeypatch.setattr(store, "render_prefix", lambda files: pytest.fail("rendered again"))
     engine.ask("q")
     assert choose(engine).snapshot.id == first and fake.calls[-1]["input"][0] == fake.calls[0]["input"][0]
+
+
+def test_cleanup_from_a_peer_waits_while_a_question_reads_its_candidates(engine, clock, monkeypatch):
+    """A peer's cleanup between inventory and overlay calculation would remove the candidate being read."""
+    import threading
+
+    from cag_mcp import engine as engine_mod
+
+    engine.ask("q")
+    cdir = corpus_dir(engine)
+    sid = choose(engine).snapshot.id
+    clock.advance(6.5 * 24 * H)  # cache expired, same files: the stored prefix is reused; unused for 6.5 days
+    real, peers = engine_mod._overlay_for, []
+
+    def overlay_for(snap, sel, s):
+        if not peers:
+
+            def peer():
+                with store.corpus_lock(cdir):
+                    store.cleanup(cdir, clock.now + 24 * H)  # 7.5 days after the last use, unless it was touched
+
+            peers.append(threading.Thread(target=peer))
+            peers[0].start()
+            peers[0].join(0.3)
+            assert peers[0].is_alive(), "the peer's cleanup ran inside the question's inventory"
+        return real(snap, sel, s)
+
+    monkeypatch.setattr(engine_mod, "_overlay_for", overlay_for)
+    assert engine.answer("q")["snapshot"] == sid
+    peers[0].join(5)
+    assert [s.id for s in store.snapshots(cdir)] == [sid]  # touched before the lock was released
+
+
+def test_cleanup_also_runs_when_a_stored_prefix_is_reused(engine, project, clock):
+    engine.ask("q")
+    old = choose(engine).snapshot.id
+    write(project, {"docs/install.md": "changed\n"})
+    clock.advance(13 * H)
+    engine.ask("q")
+    kept = choose(engine).snapshot.id
+    clock.advance(7 * 24 * H)  # `old` unused for 7 days 13 h, `kept` for 7 days: expired, same files
+    assert old != kept and engine.answer("q")["snapshot"] == kept
+    assert [s.id for s in store.snapshots(corpus_dir(engine))] == [kept]
+
+
+def test_status_right_after_rebuilding_a_changed_checkout_shows_the_last_request(engine, project):
+    old = engine.answer("q")["snapshot"]
+    write(project, {"docs/install.md": "changed\n"})
+    engine.rebuild()
+    assert f"last request (snapshot {old})" in engine.status()

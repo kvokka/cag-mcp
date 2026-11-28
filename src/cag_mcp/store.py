@@ -48,6 +48,11 @@ def file_lock(path: Path) -> Iterator[None]:
             fcntl.flock(f, fcntl.LOCK_UN)
 
 
+def corpus_lock(cdir: Path):
+    """Held by publication, cleanup, and by every reader from inventory until the chosen snapshot is touched."""
+    return file_lock(cdir / ".corpus.lock")
+
+
 def _write_json(path: Path, data: object) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=1, sort_keys=True))
@@ -61,7 +66,8 @@ class Ledger:
     prefix_bytes: int
     last_write: float | None = None
     last_read: float | None = None
-    last_used: float | None = None
+    last_used: float | None = None  # chosen, built or requested: what cleanup goes by
+    last_request_at: float | None = None  # the last completed request
     bytes_per_token: float | None = None  # measured from usage after the first request
     requests: int = 0
     tokens: dict[str, int] = field(default_factory=lambda: dict.fromkeys(TOKEN_KINDS, 0))
@@ -137,10 +143,12 @@ class Snapshot:
                 lg.mismatch_alive_not_read += 1
             if not predicted_alive and usage.cached:
                 lg.mismatch_dead_but_read += 1
-            lg.last_used = now
+            lg.last_used = lg.last_request_at = now
             lg.pinned = False
             lg.requests += 1
             current = {kind: getattr(usage, kind) for kind in TOKEN_KINDS}
+            if unsplit := usage.written - usage.written_30m - usage.written_12h:  # the per-TTL split is optional
+                current[f"written_{ttl}"] += unsplit
             for key, value in current.items():
                 lg.tokens[key] = lg.tokens.get(key, 0) + value
                 if is_long(usage.input):
@@ -160,16 +168,17 @@ def snapshot_id(prefix: bytes, model: str) -> str:
 def build(cdir: Path, files: dict[str, str], model: str, ttl: str, now: float) -> Snapshot:
     """Render and store a snapshot; identical content, model and instructions give the same snapshot.
 
-    Publication and cleanup hold the corpus lock, so cleanup never removes a snapshot that a build just returned.
+    Publication holds the corpus lock, so cleanup never removes a snapshot that a build just returned.
+    The caller must not hold the corpus lock.
     """
     prefix, ranges = render_prefix(files)
     sid = snapshot_id(prefix, model)
     target = cdir / sid
     cdir.mkdir(parents=True, exist_ok=True)
-    with file_lock(cdir / ".corpus.lock"):
+    with corpus_lock(cdir):
         if (target / "ledger.json").is_file():
             snap = Snapshot(target)
-            _touch(snap, now)
+            touch(snap, now)
             return snap
         tmp = Path(tempfile.mkdtemp(prefix=".build-", dir=cdir))
         manifest = {
@@ -184,17 +193,9 @@ def build(cdir: Path, files: dict[str, str], model: str, ttl: str, now: float) -
     return Snapshot(target)
 
 
-def _touch(snap: Snapshot, now: float) -> None:
+def touch(snap: Snapshot, now: float) -> None:
+    """Mark a snapshot as used so cleanup keeps it for 7 more days; call it under the corpus lock."""
     snap.update_ledger(lambda lg: setattr(lg, "last_used", max(lg.last_used or 0, now)))
-
-
-def claim(snap: Snapshot, now: float) -> bool:
-    """Mark a chosen snapshot as used so cleanup keeps it; False when cleanup removed it already."""
-    with file_lock(snap.path.parent / ".corpus.lock"):
-        if not (snap.path / "ledger.json").is_file():
-            return False
-        _touch(snap, now)
-        return True
 
 
 def snapshots_with_ledgers(cdir: Path) -> list[tuple[Snapshot, Ledger]]:
@@ -218,22 +219,24 @@ def snapshots(cdir: Path) -> list[Snapshot]:
 
 
 def cleanup(cdir: Path, now: float) -> None:
-    """Remove snapshot directories unused for 7 days, and half-built ones older than an hour."""
+    """Remove snapshot directories unused for 7 days, and half-built ones older than an hour.
+
+    The caller holds the corpus lock.
+    """
     if not cdir.is_dir():
         return
-    with file_lock(cdir / ".corpus.lock"):
-        for p in cdir.iterdir():
-            if not p.name.startswith(".build-"):
-                continue
-            try:
-                stale = time.time() - p.stat().st_mtime > 3600  # mtime is wall-clock time
-            except FileNotFoundError:
-                continue
-            if stale:
-                shutil.rmtree(p, ignore_errors=True)
-        for snap, lg in snapshots_with_ledgers(cdir):
-            if now - (lg.last_used or lg.created) > UNUSED_SNAPSHOT_SECONDS:
-                shutil.rmtree(snap.path, ignore_errors=True)
+    for p in cdir.iterdir():
+        if not p.name.startswith(".build-"):
+            continue
+        try:
+            stale = time.time() - p.stat().st_mtime > 3600  # mtime is wall-clock time
+        except FileNotFoundError:
+            continue
+        if stale:
+            shutil.rmtree(p, ignore_errors=True)
+    for snap, lg in snapshots_with_ledgers(cdir):
+        if now - (lg.last_used or lg.created) > UNUSED_SNAPSHOT_SECONDS:
+            shutil.rmtree(snap.path, ignore_errors=True)
 
 
 def hash_text(text: str) -> str:

@@ -158,9 +158,18 @@ class Engine:
                 f"corpus `{s.name}` is about {est:,} tokens, over max_input_tokens ({s.max_input_tokens:,}); "
                 f"narrow include/exclude or split it into several corpora"
             )
-        now = self.clock()
-        store.cleanup(self._cdir(s), now)
-        return store.build(self._cdir(s), sel.files, s.model, s.cache_ttl, now)
+        return store.build(self._cdir(s), sel.files, s.model, s.cache_ttl, self.clock())
+
+    def _cleanup_and_choose(self, s: Settings, sel: Selection) -> Choice:
+        """Under the corpus lock from inventory until the chosen snapshot is touched, so cleanup cannot remove a
+        candidate while its prefix is read for the overlay, nor the chosen one before the request."""
+        cdir = self._cdir(s)
+        with store.corpus_lock(cdir):
+            store.cleanup(cdir, self.clock())
+            choice = self.choose(s, sel)
+            if choice.snapshot:
+                store.touch(choice.snapshot, self.clock())
+        return choice
 
     def _send(self, s: Settings, snap: store.Snapshot, request: dict[str, Any]) -> Any:
         """Send one request; a cold write is serialized so parallel questions wait for one write."""
@@ -191,9 +200,7 @@ class Engine:
             raise CorpusError("the question is empty")
         s = self._settings(cfg, corpus)
         sel = self._select(s)
-        choice = self.choose(s, sel)
-        if choice.snapshot and not store.claim(choice.snapshot, self.clock()):
-            choice = Choice(None, Overlay(), "the chosen snapshot was removed by cleanup")
+        choice = self._cleanup_and_choose(s, sel)
         snap = choice.snapshot or self._build(s, sel)
         tail = ([choice.overlay.text] if not choice.overlay.empty else []) + [f"Question: {question.strip()}"]
         request = provider.build_request(
@@ -234,6 +241,8 @@ class Engine:
             return self.hint()
         s = self._settings(cfg, corpus)
         sel = self._select(s)
+        with store.corpus_lock(self._cdir(s)):
+            store.cleanup(self._cdir(s), self.clock())
         snap = self._build(s, sel)
 
         def pin(lg: store.Ledger) -> None:
@@ -261,7 +270,9 @@ class Engine:
         except CorpusError as e:
             return "\n".join(out + [f"error: {e}"])
         nbytes = sum(len(t.encode()) for t in sel.files.values())
-        inventory = self.inventory(s)
+        with store.corpus_lock(self._cdir(s)):  # read-only, but cleanup must not run between inventory and choose
+            inventory = self.inventory(s)
+            choice = self.choose(s, sel, inventory)
         ledgers = {snap.id: lg for snap, lg in inventory}
         measured = [lg.bytes_per_token for lg in ledgers.values() if lg.bytes_per_token]
         ratio = measured[-1] if measured else store.DEFAULT_BYTES_PER_TOKEN
@@ -274,7 +285,6 @@ class Engine:
         elif est > s.long_prompt_tokens:
             warnings.append(f"the corpus is over long_prompt_tokens ({s.long_prompt_tokens:,})")
 
-        choice = self.choose(s, sel, inventory)
         if choice.snapshot is None:
             out.append(f"snapshot in use: none ({choice.reason}); the next question builds one")
         else:
@@ -295,8 +305,8 @@ class Engine:
                 f"limits: max_percent {pct if s.overlay_max_percent else 'off'}, "
                 f"max_tokens {f'{s.overlay_max_tokens:,}' if s.overlay_max_tokens else 'off'}"
             )
-        last = max(ledgers.items(), key=lambda kv: kv[1].last_used or 0, default=None)
-        if last and last[1].requests:
+        last = max(ledgers.items(), key=lambda kv: kv[1].last_request_at or 0, default=None)
+        if last and last[1].last_request_at:
             lr = last[1].last_request
             out.append(f"last request (snapshot {last[0]}): cached {lr['cached']:,}, written {lr['written']:,}")
 

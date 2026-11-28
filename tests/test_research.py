@@ -368,7 +368,7 @@ def trial(probe: str, end: float, early: dict | None, term: dict | None, ctl: di
     return out
 
 
-FULL, MISS = {"cached": 54_000}, {"written": 55_000}
+FULL, MISS = {"cached": 55_000}, {"written": 55_000}  # a whole-entry hit reads what its write left
 
 
 def s2(*rows) -> str:
@@ -483,19 +483,23 @@ def test_a_canary_pair_whose_long_read_went_out_hours_later_is_not_counted(tmp_p
     s3 = section((tmp_path / "run" / "REPORT.md").read_text(), "S3")
     line = next(x for x in s3.splitlines() if x.startswith("- A, planned 1 h"))
     assert "(1 h after its write), long read at " in line and "(5 h)" in line
-    assert line.endswith(": agree (both live) (not counted: the reads went out 14400 s apart, more than 300 s).")
+    assert line.endswith(": agree (both live) (not counted: the reads ran up to 14400 s apart, more than 300 s).")
     assert "3 of 4 scheduled pairs are complete and valid" in s3 and "stand in for" not in s3
 
 
 def test_a_long_read_that_hit_only_its_short_start_is_no_long_prefix_hit():
     # S3 B: the long entry is gone but the long read still hits the 5k before its first breakpoint.
-    long = {"prefix_key": "S3B+S3B+"}
+    # It took exactly what an observed request of its 5k start left: its own entry was not read.
+    long = {"prefix_key": "S3B-13h+S3B-13h+"}
     rows = trial("S3B", 13, {"cached": 5_000, "tokens": 5_000}, {"cached": 5_000} | long, MISS | long)
     lines = research.implications("S3", rows)
     assert any("B: long read at 13 h after the write (S3B-13h): read." in line for line in lines)
     assert any("the entry was gone" in line for line in lines) and not any("A read extends" in x for x in lines)
     rows = trial("S3B", 13, {"cached": 5_000, "tokens": 5_000}, FULL | long, {"cached": 5_000} | long)
-    assert any(line.startswith("B: A read extends the entry") for line in research.implications("S3", rows))
+    short_write = rec("S3B-ctl-13h", "write", 0, written=5_000, tokens=5_000, planned=0, prefix_key="S3B-13h")
+    assert any(
+        line.startswith("B: A read extends the entry") for line in research.implications("S3", [short_write] + rows)
+    )
 
 
 def test_an_s3_terminal_miss_a_full_ttl_after_the_short_read_does_not_contradict_extension(tmp_path: Path, monkeypatch):
@@ -611,12 +615,12 @@ def test_a_read_after_a_write_without_usage_has_no_age_and_no_lifetime_claim(tmp
     r, _ = runner(run_dir)
     call = research.Runner.call
 
-    def lost_write(self, req, estimate):  # the 5k write at 0.5 h answers without usage; the fake never caches it
+    def lost_write(self, req, estimate, **kw):  # the 5k write at 0.5 h answers without usage; the fake never caches it
         if req["prompt_cache_key"].endswith("-S1-5k-0.5h") and self.clock() == START:
             with self._lock:
                 self.spent += estimate
             return {"error": "the response carries no usage", "cost_usd": estimate, "cost_estimated": True}
-        return call(self, req, estimate)
+        return call(self, req, estimate, **kw)
 
     monkeypatch.setattr(research.Runner, "call", lost_write)
     assert r.run({"S1"}) == 0
@@ -640,8 +644,8 @@ def test_a_replayed_terminal_read_that_hits_the_lost_attempts_write_is_no_extens
     r = natural_lifetime_runner(run_dir, monkeypatch, 12, read_extends=False)
     call = research.Runner.call
 
-    def crash_after_terminal(self, req, estimate):  # the 13 h read misses and writes, then the process dies
-        out = call(self, req, estimate)
+    def crash_after_terminal(self, req, estimate, **kw):  # the 13 h read misses and writes, then the process dies
+        out = call(self, req, estimate, **kw)
         if req["prompt_cache_key"].endswith("-S2-13h") and self.clock() - START >= 13 * research.H:
             raise Crash
         return out
@@ -712,7 +716,8 @@ def test_s7_records_each_copys_dispatch_time_and_shows_its_span(tmp_path: Path, 
     assert all(x["actual_ts"] == x["sent_ts"] and x["actual_utc"] == research._iso(x["sent_ts"]) for x in copies)
     assert all(x["hours_after_write"] == 0 for x in copies)
     s7 = section((run_dir / "REPORT.md").read_text(), "S7")
-    assert s7.count("(sent ") == 5 and "returned " in s7
+    parallel = [x for x in s7.splitlines() if "| parallel |" in x]
+    assert len(parallel) == 5 and all("(sent " in x and "returned " in x for x in parallel)
 
 
 def test_s6_without_an_observed_write_makes_no_billing_claim():
@@ -753,7 +758,7 @@ def prewarm_pair(d: float, s1_age: float, s5_age: float, s1: dict, s5: dict) -> 
 
 
 def test_s5_pairs_by_planned_delay_despite_live_jitter():
-    hit = {"cached": 54_000}
+    hit = {"cached": 55_000}
     rows = prewarm_pair(1, 0.98, 1.02, hit, hit) + prewarm_pair(12.5, 12.53, 12.55, MISS, hit)
     lines = research.implications("S5", [r for r in rows if r["scenario"] == "S5"], rows)
     assert (
@@ -828,7 +833,7 @@ def test_a_late_prewarm_read_that_missed_like_its_control_is_not_counted_as_agre
     s5 = section((tmp_path / "run" / "REPORT.md").read_text(), "S5")
     assert (
         "planned 12.5h: prewarmed entry read at 13.5 h [no read, write], normal write (S1, 55k) read at 12.5 h "
-        "[no read, write] (not counted: the same outcome more than 0.25 h apart)." in s5
+        "[no read, write] (not counted: the same outcome possibly more than 0.25 h apart)." in s5
     )
     assert "3 of 4 planned delays agree" in s5 and "inconclusive" in s5 and "matched" not in s5
 
@@ -969,8 +974,8 @@ def test_an_s6_tail_replayed_after_an_interruption_makes_no_billing_claim(tmp_pa
             r.clock.now = START + 13 * research.H
         return request(self, run_id, step)
 
-    def crash_after_first_tail(self, req, estimate):  # it writes the prefix again, then its record is lost
-        out = call(self, req, estimate)
+    def crash_after_first_tail(self, req, estimate, **kw):  # it writes the prefix again, then its record is lost
+        out = call(self, req, estimate, **kw)
         if len(fake.calls) == 2:
             raise Crash
         return out
@@ -1014,7 +1019,7 @@ def test_a_short_read_delayed_past_the_long_entrys_minimum_cannot_show_that_it_i
     assert "B: short read at 12.75 h after the write (S3B-13h): read." in lines  # both raw outcomes stay
     assert "B: long read at 13 h after the write (S3B-13h): no read, write." in lines
     verdict = next(x for x in lines if x.startswith("B: end point 13 h"))
-    assert f"went out at {research._iso(late)}, 12.75 h after the tested entry's observed write" in verdict
+    assert f"went out at {research._iso(late)}, up to 12.75 h after the tested entry's observed write" in verdict
     assert "past the documented minimum" in verdict and verdict.endswith("cannot tell.")
     assert not any("keep `cache_read_extends_ttl = false`" in x or "was gone" in x for x in lines)
     assert any("Extension is inconclusive" in x for x in lines)
@@ -1115,3 +1120,113 @@ def test_s7_overlap_needs_strictly_intersecting_spans(tmp_path: Path):
     assert r.run({"S7"}) == 0
     s7 = section((run_dir / "REPORT.md").read_text(), "S7")
     assert "0 of 5 copies overlapped every other copy in time" in s7 and "for 5 it is unknown" in s7
+
+
+def test_ages_span_the_call_boundaries_of_a_slow_write(tmp_path: Path, monkeypatch):
+    # Entries live 13 h and reads never extend them. The trial's write takes 7.5 min before it writes, and the
+    # control's terminal read goes out 7.5 min after the trial's: the trial hits a 12.875 h old entry, the control
+    # misses a 13 h old one, while dispatch times date both at 13 h.
+    r = natural_lifetime_runner(tmp_path / "run", monkeypatch, 13, read_extends=False)
+    create, request, slow = r.client._create, research.Runner.request, 7.5 * 60
+
+    def slow_trial_write(**req):
+        if req["prompt_cache_key"].endswith("-S2-13h") and not any(
+            c["prompt_cache_key"] == req["prompt_cache_key"] for c in r.client.calls
+        ):
+            r.clock.now += slow
+        return create(**req)
+
+    def late_control(self, run_id, step):
+        if step["probe"] == "S2-ctl-13h" and step["action"] == "read":
+            r.clock.now += slow
+        return request(self, run_id, step)
+
+    r.client.responses.create = slow_trial_write
+    monkeypatch.setattr(research.Runner, "request", late_control)
+    assert r.run({"S2"}) == 0
+    write = next(x for x in records(tmp_path / "run") if x["probe"] == "S2-13h" and x["action"] == "write")
+    assert write["done_ts"] - write["sent_ts"] == slow
+    text = section((tmp_path / "run" / "REPORT.md").read_text(), "S2")
+    assert "terminal read at 12.88 to 13 h was [read]" in text and "was [no read, write] at 13 h" in text
+    assert "across the call boundaries of both writes and both reads" in text
+    assert "A read extends" not in text and "extends_ttl = true" not in text
+    # the table shows the range too
+    assert any(x.startswith("| S2-13h | read |") and "| 12.88 to 13 |" in x for x in text.splitlines())
+
+
+def test_lifetime_and_prewarm_inferences_hold_across_the_write_span():
+    slow = {"write_ts": START, "write_done_ts": START + 0.5 * research.H}  # the write took half an hour
+    s1 = [rec("S1-55k-12.5h", "write", 0, written=55_000), rec("S1-55k-12.5h", "read", 12.25, cached=55_000, **slow)]
+    text = " ".join(research.implications("S1", s1))
+    assert "Reads hit past 12h" not in text and "No read missed before" not in text
+    assert "may lie on either side of the 12h minimum (11.75 to 12.25 h)" in text
+    s1[1]["usage"] |= {"cached": 0, "written": 55_000}
+    assert "A read missed at an age that may lie within the documented 12h minimum" in " ".join(
+        research.implications("S1", s1)
+    )
+    # A prewarmed entry hit at 12.6 h after a write that took 0.25 h, a normal one missed at 12.5 h: one shared
+    # lifetime of about 12.4 h explains both, so they do not differ.
+    rows = prewarm_pair(12.5, 12.5, 12.6, MISS, FULL)
+    rows[-1] |= {"write_ts": START, "write_done_ts": START + 0.25 * research.H}
+    text = " ".join(research.implications("S5", [r for r in rows if r["scenario"] == "S5"], rows))
+    assert "one lifetime between 12.35 to 12.6 h and 12.5 h explains both" in text
+    assert "lifetimes differ" not in text
+
+
+def test_a_partial_read_is_never_a_whole_entry_hit():
+    # S6: the tail read 1,024 of the 54,990 tokens the write left and wrote the rest again.
+    s6 = [rec("S6", "write", 0, written=54_990), rec("S6", "tail", 0.5, cached=1_024, written=53_966, uncached=0)]
+    line = next(x for x in research.implications("S6", s6) if x.startswith("tail"))
+    assert (
+        "it read only part of the prefix (cached 1,024 of the 54,990 its observed write left, written 53,966)" in line
+    )
+    assert "the prefix was read" not in line
+    s6[1]["usage"] |= {"cached": 54_990, "written": 0}  # the whole-prefix control
+    line = next(x for x in research.implications("S6", s6) if x.startswith("tail"))
+    assert "the prefix was not billed again as a write" in line
+    # S3 A: four valid pairs; two long reads took 30,000 of the long entry and rewrote 25,000, two missed.
+    part, short = {"cached": 30_000, "written": 25_000}, {"cached": 5_000}
+    rows = [
+        r for t in research.CANARY_TS for r in canary(t, *((short, part) if t < 12 else ({"written": 5_000}, MISS)))
+    ]
+    lines = research.implications("S3", rows)
+    for t in (1, 6):
+        assert pair_line(lines, t).endswith(
+            "a read took part of its entry (not counted: the long read took only part of its entry (cached 30,000 of "
+            "the 50,000 its observed write left, written 25,000))."
+        )
+    assert pair_line(lines, 18).endswith(": agree (both gone).")
+    assert any("2 of 4 scheduled pairs" in x and "insufficient data" in x for x in lines)
+    assert not any("stand in for" in x or "both live" in x for x in lines)
+    # S1 and S2: a partial read is no hit for the lifetime and no live entry for the extension.
+    s1 = [rec("S1-55k-6h", "write", 0, written=55_000), rec("S1-55k-6h", "read", 6, **part)]
+    text = " ".join(research.implications("S1", s1))
+    assert "reads that took only part of their entry are left out of the lifetime: S1-55k-6h at 6 h" in text
+    assert "No read missed" not in text and "reads that hit at none" in text
+    text = s2(trial("S2", 13, FULL, part, MISS))
+    assert "it read only part of the entry" in text and "A read extends" not in text
+
+
+def test_s7_a_zero_length_span_inside_another_is_no_overlap():
+    rows = [
+        rec("S7", "parallel", 0, written=1, replica=0, sent_ts=START, done_ts=START + 10),
+        rec("S7", "parallel", 0, cached=1, replica=1, sent_ts=START + 5, done_ts=START + 5),
+    ]
+    line = next(x for x in research.implications("S7", rows) if "copies overlapped every other" in x)
+    assert line.startswith("0 of 2 copies overlapped every other copy in time, 0 did not overlap at least one other")
+    assert "for 2 it is unknown" in line
+    rows[1] |= {"done_ts": START + 6}  # a shared second: measurable
+    line = next(x for x in research.implications("S7", rows) if "copies overlapped every other" in x)
+    assert line.startswith("2 of 2 copies overlapped every other copy in time")
+
+
+def test_a_partial_early_read_or_a_slow_canary_read_counts_for_nothing():
+    # S2: the 11 h read took 30,000 of the 55,000 the write left and wrote nothing: no touch of the whole entry.
+    text = s2(trial("S2", 13, {"cached": 30_000}, FULL, MISS))
+    assert "the read at 11 h read only part of its entry (cached 30,000 of the 55,000" in text
+    assert "A read extends" not in text
+    # S3 A: both reads went out together, but the long one returned 10 minutes later.
+    rows = canary(6, {"cached": 5_000}, {"cached": 55_000})
+    rows[-1]["done_ts"] = rows[-1]["actual_ts"] + 600
+    line = pair_line(research.implications("S3", rows), 6)
+    assert line.endswith("agree (both live) (not counted: the reads ran up to 600 s apart, more than 300 s).")

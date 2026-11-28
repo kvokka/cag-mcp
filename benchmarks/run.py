@@ -835,11 +835,12 @@ def write_report(out: Path, corpus: Path, rows: list, overlay: list, systems: li
     )
     text += (
         "## Accuracy and cost\n\nEvery metric twice: against the original golden set and the adjudicated one. "
-        "A failed row counts as wrong; time covers only the rows that succeeded, tokens and cost the rows that "
-        "succeeded plus what a failed row is known to have billed: the usage of a request whose answer was unusable "
-        "and the embeddings of a naive-baseline row (`tokens only` when no cost is known or a price is unknown, `known "
-        "subtotal` when a failed request's billing is unknown). The naive baseline's cost includes its embeddings: the "
-        "index is embedded once, within its first question, and counted there even when that question fails.\n\n"
+        "A failed row counts as wrong; time covers only the rows that succeeded, tokens and cost what every row is "
+        "known to have billed, a failed row's too: the usage of a request whose answer was unusable and the "
+        "embeddings of a naive-baseline row (`tokens only` when no cost is known or a price is unknown, `known "
+        "subtotal` when some request's billing is unknown, a response without usage included, which makes its tokens "
+        "a known subtotal too). The naive baseline's cost includes its embeddings: the index is embedded once, within "
+        "its first question, and counted there even when that question fails.\n\n"
     )
     text += "| system | questions | errors | file hit (orig / adj) | lines overlap (orig / adj) | median s | "
     text += "uncached | cached | written | output | embedding | cost $ |\n"

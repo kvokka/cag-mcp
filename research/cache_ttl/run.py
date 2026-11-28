@@ -48,7 +48,7 @@ EARLY_READ_H, EXTENSION_ENDS = 11, (13, 23)  # the extension trials: a read at 1
 # A trial and its control are compared only when their terminal reads ran at actual ages this close.
 COMPARABLE_H = 0.25
 CANARY_TS = (1, 6, 12.5, 18)  # the planned hours of the S3 and S4 A pairs
-# An A pair is counted only when its short and long reads went out at most this many seconds apart.
+# An A pair is counted only when its short and long reads ran (dispatch to return) at most this many seconds apart.
 PAIR_SECONDS = 300
 PREWARM_DELAYS = (1, 11, 12.5, 14)  # the planned hours of the S5 prewarm reads; S1 at 55k reads at each of them
 SCENARIOS = {
@@ -463,11 +463,11 @@ class Runner:
                 for t in threads:
                     t.join()
             else:
-                results = [self.call(req, estimate)]
+                results = [self.call(req, estimate, timed=True)]
             new = []
             for i, result in enumerate(results):
-                ts = result.get("sent_ts", actual)  # a parallel copy's own dispatch time
-                write_ts = _write_time(records, step, ts, result)
+                ts = result.get("sent_ts", actual)  # each request's (each parallel copy's) own dispatch time
+                write = _write_span(records, step, (ts, result.get("done_ts", ts)), result)
                 new.append(
                     {
                         "step": step["id"],
@@ -482,9 +482,11 @@ class Runner:
                         "actual_utc": _iso(ts),
                         "actual_ts": ts,
                         "hours_after_start": round((ts - state["start"]) / H, 4),
-                        # rounded for display only: the report compares ages from write_ts and actual_ts
-                        "hours_after_write": None if write_ts is None else round((ts - write_ts) / H, 4),
-                        "write_ts": write_ts,
+                        # dispatch to dispatch, rounded for display only: the report compares ages from the call
+                        # boundaries of the write (write_ts, write_done_ts) and of this request (actual_ts, done_ts)
+                        "hours_after_write": None if write is None else round((ts - write[0]) / H, 4),
+                        "write_ts": None if write is None else write[0],
+                        "write_done_ts": None if write is None else write[1],
                         "attempt": attempt,
                         "replica": i,
                         "replicas": step["n"],
@@ -501,22 +503,29 @@ class Runner:
         return 0
 
 
-def _write_time(
-    records: list[dict[str, Any]], step: dict[str, Any], now: float, result: dict[str, Any] | None = None
-) -> float | None:
-    """When the entry this step reads was written: now for a step that writes (unless its usage shows that it
-    only read an entry and wrote nothing, like a prewarm of a live entry), else the latest earlier request of the
-    probe that billed a write of the same prefix (a read that missed writes the entry again), else of any prefix of
-    the probe (S4 never writes the short prefix on its own), else None: no write was observed (it failed, or its
-    response carried no usage), so the age of what this step reads is unknown."""
+def _write_span(
+    records: list[dict[str, Any]],
+    step: dict[str, Any],
+    span: tuple[float, float],
+    result: dict[str, Any] | None = None,
+) -> tuple[float, float] | None:
+    """The call boundaries (dispatch, return) of the request that wrote the entry this step reads: this step's own
+    `span` for a step that writes (unless its usage shows that it only read an entry and wrote nothing, like a
+    prewarm of a live entry), else those of the latest earlier request of the probe that billed a write of the same
+    prefix (a read that missed writes the entry again), else of any prefix of the probe (S4 never writes the short
+    prefix on its own), else None: no write was observed (it failed, or its response carried no usage), so the age of
+    what this step reads is unknown. The write happened somewhere within those boundaries."""
     writes = [r for r in records if r["probe"] == step["probe"] and r.get("usage", {}).get("written")]
     same = [r for r in writes if r["prefix_key"] == prefix_key(step)]
     usage = (result or {}).get("usage")
     if step["action"] == "parallel" or (
         step["action"] in ("write", "prewarm") and not (usage and usage["cached"] and not usage["written"])
     ):
-        return now
-    return max(r["actual_ts"] for r in (same or writes)) if writes else None
+        return span
+    if not writes:
+        return None
+    w = max(same or writes, key=lambda r: r["actual_ts"])
+    return w["actual_ts"], _done(w)
 
 
 def _iso(ts: float) -> str:
@@ -537,11 +546,84 @@ def _hit(r: dict[str, Any]) -> str:
     return ("read" if u["cached"] else "no read") + (", write" if u["written"] else "")
 
 
-def _age(r: dict[str, Any]) -> float | None:
-    """Hours from the observed write of the entry `r` reads to `r`, unrounded; None when no write was observed."""
-    if "write_ts" not in r:  # a hand-built row without timestamps
-        return r["hours_after_write"]
-    return None if r["write_ts"] is None else (r["actual_ts"] - r["write_ts"]) / H
+def _done(r: dict[str, Any]) -> float:
+    """When the request `r` returned (a record without call boundaries: when it went out)."""
+    return r.get("done_ts", r["actual_ts"])
+
+
+def _between(a: dict[str, Any], b: dict[str, Any]) -> tuple[float, float]:
+    """Hours from what request `a` did to what request `b` did, unrounded: the least and the most that their call
+    boundaries allow (from `a`'s return to `b`'s dispatch, from `a`'s dispatch to `b`'s return)."""
+    return (b["actual_ts"] - _done(a)) / H, (_done(b) - a["actual_ts"]) / H
+
+
+def _written(r: dict[str, Any]) -> dict[str, Any] | None:
+    """The call boundaries of the observed write of the entry `r` reads, shaped as a record; None without one."""
+    if "write_ts" not in r:  # a hand-built row without timestamps: its age only
+        a = r["hours_after_write"]
+        return None if a is None else {"actual_ts": r["actual_ts"] - a * H}
+    if r["write_ts"] is None:
+        return None
+    return {"actual_ts": r["write_ts"], "done_ts": r.get("write_done_ts") or r["write_ts"]}
+
+
+def _ages(r: dict[str, Any]) -> tuple[float, float] | None:
+    """The youngest and the oldest age, in hours, that the entry `r` reads can have had while `r` ran, from the call
+    boundaries of its observed write and of `r`; None when no write was observed. Every inference from an age must
+    hold across this whole range."""
+    w = _written(r)
+    return None if w is None else _between(w, r)
+
+
+def _range_h(lo: float, hi: float) -> str:
+    """A range of hours for display; one value when it is the same at two decimals."""
+    a, b = round(lo, 2), round(hi, 2)
+    return f"{a:g}" if a == b else f"{a:g} to {b:g}"
+
+
+def _before(r: dict[str, Any], rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The successful requests of `r`'s probe that come before `r` in `rows`."""
+    i = next((i for i, x in enumerate(rows) if x is r), len(rows))
+    return [x for x in rows[:i] if x["probe"] == r["probe"] and "error" not in x]
+
+
+def _last_write(r: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The usage of the latest request before `r` in `rows` that billed a write of `r`'s probe and prefix."""
+    writes = [x for x in _before(r, rows) if x["prefix_key"] == r["prefix_key"] and x["usage"]["written"]]
+    return writes[-1]["usage"] if writes else None
+
+
+def _state(r: dict[str, Any], rows: list[dict[str, Any]]) -> str:
+    """What the successful read `r` shows about its own entry: `full`, `none` or `partial`.
+
+    `full`: it read at least the tokens that the latest earlier observed write of its probe and prefix in `rows` left
+    in the cache (that request's cached plus written tokens); without such a write, its own cached plus written tokens
+    stand for its prefix up to its breakpoint (a request writes what it does not read), as for an S4 short read.
+    `none`: its entry was not read: no cached tokens, or exactly what an earlier observed request of a shorter prefix
+    of the probe left (the 5k start of an S3 long read). `partial`: anything else, which shows neither a live nor a
+    gone entry. Any cached tokens, or most of the input, do not show that the whole entry was read.
+    """
+    u = r["usage"]
+    if not u["cached"]:
+        return "none"
+    w = _last_write(r, rows) or u
+    if u["cached"] >= w["cached"] + w["written"]:
+        return "full"
+    starts = {
+        x["usage"]["cached"] + x["usage"]["written"]
+        for x in _before(r, rows)
+        if r["prefix_key"].startswith(x["prefix_key"] + "+")
+    }
+    return "none" if u["cached"] in starts else "partial"
+
+
+def _cover(r: dict[str, Any], rows: list[dict[str, Any]]) -> str:
+    """The raw usage behind `_state`, for a line of the report."""
+    u, w = r["usage"], _last_write(r, rows)
+    if w is None:
+        return f"cached {u['cached']:,}, written {u['written']:,}, no observed write of its prefix"
+    left = w["cached"] + w["written"]
+    return f"cached {u['cached']:,} of the {left:,} its observed write left, written {u['written']:,}"
 
 
 def _mark_lost(records: list[dict[str, Any]]) -> None:
@@ -555,13 +637,24 @@ def _mark_lost(records: list[dict[str, Any]]) -> None:
         )
 
 
+def _age_text(r: dict[str, Any]) -> str | None:
+    """The rounded age for display: one value, or the range the call boundaries allow when it is wider."""
+    ages = _ages(r)
+    if ages is None:
+        return None
+    if round(ages[0], 4) == round(ages[1], 4) or r.get("write_ts") == r["actual_ts"]:  # exact, or its own write
+        return f"{r['hours_after_write']:g}"
+    return _range_h(*ages)
+
+
 def _h(r: dict[str, Any]) -> str:
     """The rounded age for display."""
-    if r["hours_after_write"] is None:
+    age = _age_text(r)
+    if age is None:
         return "an unknown age (no write observed)"
     if r.get("after_lost") or (r.get("retry") and r["action"] not in ("write", "prewarm", "parallel")):
-        return f"{r['hours_after_write']:g} h from the last observed write (a lost attempt may have written later)"
-    return f"{r['hours_after_write']:g} h"
+        return f"{age} h from the last observed write (a lost attempt may have written later)"
+    return f"{age} h"
 
 
 def _hours(rows: list[dict[str, Any]]) -> str:
@@ -580,26 +673,40 @@ def _lifetime(reads: list[dict[str, Any]], ttl: str, label: str, rows: list[dict
     """Lifetime claims from `reads` whose original write was observed and whose probe (in `rows`) was never sent
     again after an interrupted attempt: a lost request may have written or read the entry."""
     replayed = {r["probe"] for r in rows if r.get("retry")}
-    excluded = [r for r in reads if _age(r) is None or r["probe"] in replayed]
+    excluded = [r for r in reads if _ages(r) is None or r["probe"] in replayed]
     reads = [r for r in reads if r not in excluded]
-    hit = [r for r in reads if r["usage"]["cached"]]
-    miss = [r for r in reads if not r["usage"]["cached"]]
+    partial = [r for r in reads if _state(r, rows) == "partial"]
+    hit = [r for r in reads if _state(r, rows) == "full"]
+    miss = [r for r in reads if _state(r, rows) == "none"]
     out = [f"{label}: reads that hit at {_hours(hit)} after the write; reads that missed at {_hours(miss)}."]
     if excluded:
         out.append(
             f"{label}: {len(excluded)} reads ({', '.join(r['probe'] for r in excluded)}) are left out of the lifetime: "
             "their original write was not observed or their probe was sent again after an interrupted attempt."
         )
-    early = [r for r in miss if _age(r) < _ttl_hours(ttl)]
-    within = [r for r in hit if _age(r) < _ttl_hours(ttl)]
-    late = [r for r in hit if _age(r) >= _ttl_hours(ttl)]
+    if partial:
+        out.append(
+            f"{label}: reads that took only part of their entry are left out of the lifetime: "
+            + "; ".join(f"{r['probe']} at {_h(r)} ({_cover(r, rows)})" for r in partial)
+            + "."
+        )
+    ttl_h = _ttl_hours(ttl)
+    early = [r for r in miss if _ages(r)[1] < ttl_h]
+    unclear = [r for r in miss if _ages(r)[0] < ttl_h <= _ages(r)[1]]
+    within = [r for r in hit if _ages(r)[1] < ttl_h]
+    late = [r for r in hit if _ages(r)[0] >= ttl_h]
     if early:
         out.append(
             f"A read missed before the documented {ttl} minimum ({_hours(early)}): entries can die early, so "
             "warm-up is worth studying for this size."
         )
+    elif unclear:
+        out.append(
+            f"A read missed at an age that may lie within the documented {ttl} minimum ({_hours(unclear)}, from the "
+            "call boundaries of the write and the read): cannot tell whether entries die early."
+        )
     elif within:  # only reads that ran inside the minimum say anything about it
-        oldest = max(within, key=_age)
+        oldest = max(within, key=lambda r: _ages(r)[1])
         out.append(
             f"No read missed before the documented {ttl} minimum (reads within it hit up to {_h(oldest)}): "
             "within that span the server needs no warm-up."
@@ -608,18 +715,17 @@ def _lifetime(reads: list[dict[str, Any]], ttl: str, label: str, rows: list[dict
         out.append(f"No counted read ran within the documented {ttl} minimum: this says nothing about early deaths.")
     if late:
         out.append(f"Reads hit past {ttl} ({_hours(late)}): the backend kept the entry longer than the minimum.")
+    if straddle := [r for r in hit if _ages(r)[0] < ttl_h <= _ages(r)[1]]:
+        out.append(
+            f"Reads that hit at an age that may lie on either side of the {ttl} minimum ({_hours(straddle)}) count "
+            "neither as within it nor past it."
+        )
     return out
 
 
 def _planned_h(r: dict[str, Any]) -> float:
     """The planned hour of a record's step, from its id `probe@<hours>h:action:n`."""
     return float(r["step"].split("@", 1)[1].split("h:", 1)[0])
-
-
-def _full_hit(r: dict[str, Any]) -> bool:
-    """The read took most of its input from the cache: its whole prefix, not only the part before an earlier
-    breakpoint (an S3 long read can hit just its 5k start while the long entry is gone)."""
-    return r["usage"]["cached"] * 2 > r["usage"]["input"]
 
 
 def _wrote(rows: list[dict[str, Any]], read: dict[str, Any]) -> bool:
@@ -658,22 +764,33 @@ def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tup
         return "unknown", f"{at}: no billed write of the tested prefix was recorded for the trial."
     if e["usage"]["written"] and e["prefix_key"] == t["prefix_key"]:
         return "unknown", f"{at}: the {what} wrote the entry again; the terminal read does not see the original write."
+    if _state(e, trial) == "partial":
+        return "unknown", f"{at}: the {what} read only part of its entry ({_cover(e, trial)}): cannot tell."
     seen = f"after the {what} [{_hit(e)}] the terminal read at {_h(t)} was [{_hit(t)}]"
-    # the tested entry's age when the early read went out, from the two actual dispatches
-    touched = _age(t) - (t["actual_ts"] - e["actual_ts"]) / H
-    if e["prefix_key"] != t["prefix_key"] and touched >= ttl and not _full_hit(t):
-        # the early read hit another entry and the terminal read missed: whether the tested entry still lived when
-        # the other one was touched is unobserved (a terminal hit would show that it did)
+    # Every age and interval below is the range the call boundaries allow; an inference must hold across all of it.
+    state, (t_lo, t_hi) = _state(t, trial), _ages(t)
+    # the tested entry's age when the early read did its work
+    touched = _between(_written(t), e)[1]
+    if e["prefix_key"] != t["prefix_key"] and touched >= ttl and state != "full":
+        # the early read hit another entry and the terminal read did not hit the whole tested one: whether the tested
+        # entry still lived when the other one was touched is unobserved (a terminal full hit would show that it did)
         return "unknown", (
-            f"{at}: {seen}; the {what} went out at {e['actual_utc']}, {round(touched, 2):g} h after the tested "
+            f"{at}: {seen}; the {what} went out at {e['actual_utc']}, up to {round(touched, 2):g} h after the tested "
             "entry's observed write, past the documented minimum, so that entry may already have been gone when the "
             "read touched another one: cannot tell."
         )
-    if _age(t) < ttl:
+    if state == "partial":
+        return "unknown", (
+            f"{at}: {seen} ({_cover(t, trial)}): it read only part of the entry, which shows neither a live nor a "
+            "gone entry: cannot tell."
+        )
+    if t_hi < ttl:
         return "unknown", f"{at}: {seen}, within the minimum TTL."
-    if not _full_hit(t):
+    if t_lo < ttl:
+        return "unknown", f"{at}: {seen}, at an age that may lie within the minimum TTL."
+    if state == "none":
         # between the two dispatches: in S3 the ages of e and t count from different writes
-        if (t["actual_ts"] - e["actual_ts"]) / H < ttl:
+        if _between(e, t)[1] < ttl:
             return "gone", f"{at}: {seen}: the entry was gone less than the minimum TTL after the read."
         return "unknown", f"{at}: {seen}, a full minimum TTL after the read: consistent with and without extension."
     if not ctl:
@@ -682,14 +799,19 @@ def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tup
     if not _wrote(control, c):
         return "unknown", f"{at}: {seen}; no billed write of the tested prefix was recorded for the control."
     seen += f"; the control without the {what} was [{_hit(c)}] at {_h(c)}"
-    gap = _age(t) - _age(c)  # how much older the trial's hit was than the control, unrounded
-    if _full_hit(c):
-        if abs(gap) > COMPARABLE_H:
-            return "unknown", f"{at}: {seen}: more than {COMPARABLE_H:g} h apart, not comparable."
+    c_lo, c_hi = _ages(c)
+    gap = (t_lo - c_hi, t_hi - c_lo)  # how much older the trial's hit was than the control
+    c_state = _state(c, control)
+    if c_state == "partial":
+        return "unknown", f"{at}: {seen} ({_cover(c, control)}): the control read only part of its entry."
+    if c_state == "full":
+        if not -COMPARABLE_H <= gap[0] <= gap[1] <= COMPARABLE_H:
+            return "unknown", f"{at}: {seen}: possibly more than {COMPARABLE_H:g} h apart, not comparable."
         return "same", f"{at}: {seen}: the control lived as long."
-    if not 0 <= gap <= COMPARABLE_H:  # a control that missed later than the trial hit fits one natural lifetime
+    if not 0 <= gap[0] <= gap[1] <= COMPARABLE_H:  # a control that missed later than the trial hit fits one lifetime
         return "unknown", (
-            f"{at}: {seen}: a control miss counts only at the trial's age or up to {COMPARABLE_H:g} h before it."
+            f"{at}: {seen}: a control miss counts only at the trial's age or up to {COMPARABLE_H:g} h before it, "
+            "across the call boundaries of both writes and both reads."
         )
     return "extends", f"{at}: {seen}: only the entry that was read lived."
 
@@ -697,7 +819,7 @@ def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tup
 def _extension(what: str, trials: dict[int, tuple[list[dict], list[dict]]]) -> list[str]:
     """Whether the early read (planned at 11 h) kept an entry alive past the minimum TTL, from independent trials.
 
-    Extension is stated only when, at some end point, the trial's terminal read hit its whole prefix past the minimum
+    Extension is stated only when, at some end point, the trial's terminal read hit its whole entry past the minimum
     TTL while its control, read at a comparable actual age, did not, and no end point contradicts it: an entry that
     simply lives longer than the minimum would make the control hit too.
     """
@@ -744,26 +866,41 @@ def _arms(records: list[dict[str, Any]], sid: str) -> list[str]:
             out.append(f"A, planned {t:g} h: no pair (a read failed or did not run).")
             continue
         s, lg = short[0], long[0]
-        same = _full_hit(s) == _full_hit(lg)  # the long entry lives only if its whole prefix was read
-        apart = abs(lg["actual_ts"] - s["actual_ts"])  # unrounded dispatch times
+        s_state, l_state = _state(s, rows), _state(lg, rows)  # the long entry lives only if all of it was read
+        same = s_state == l_state
+        partial = [
+            f"the {k} read took only part of its entry ({_cover(r, rows)})"
+            for k, r, st in (("short", s, s_state), ("long", lg, l_state))
+            if st == "partial"
+        ]
+        # the widest distance the two requests' call boundaries allow between what they saw, unrounded
+        apart = max(abs(lg["actual_ts"] - s["actual_ts"]), _done(lg) - s["actual_ts"], _done(s) - lg["actual_ts"])
         why = (
             "a request of the probe was sent again after an interrupted attempt"
             if any(r.get("retry") for r in rows)
             else "no billed original write was recorded"
             if not (_wrote(rows, lg) and (sid == "S4" or _wrote(rows, s)))  # S4 never writes the short prefix alone
-            else f"the reads went out {apart:.0f} s apart, more than {PAIR_SECONDS} s"
+            else "; ".join(partial)
+            if partial
+            else f"the reads ran up to {apart:.0f} s apart, more than {PAIR_SECONDS} s"
             if apart > PAIR_SECONDS
             else None
         )
         if why is None:
             agree.append(same)
-            states.add(_full_hit(lg))
+            states.add(l_state == "full")
         out.append(
             f"A, planned {t:g} h, short read at {s['actual_utc']} ({_h(s)} after its write), long read at "
             f"{lg['actual_utc']} ({_h(lg)}): short [{_hit(s)}, cached {s['usage']['cached']:,} of "
             f"{s['usage']['input']:,}], long [{_hit(lg)}, cached {lg['usage']['cached']:,} of "
             f"{lg['usage']['input']:,}]: "
-            + (f"agree (both {'live' if _full_hit(lg) else 'gone'})" if same else "disagree")
+            + (
+                "a read took part of its entry"
+                if partial
+                else f"agree (both {'live' if l_state == 'full' else 'gone'})"
+                if same
+                else "disagree"
+            )
             + (f" (not counted: {why})." if why else ".")
         )
     counted = f"{len(agree)} of {len(CANARY_TS)} scheduled pairs are complete and valid"
@@ -818,15 +955,22 @@ def _live_prewarm(rows: list[dict[str, Any]]) -> list[str]:
         if not prior:
             out.append(f"{head}: no earlier write was observed, so it says nothing about a live entry.")
             continue
-        age = (pw["actual_ts"] - max(r["actual_ts"] for r in prior)) / H
-        since = f"{round(age, 2):g} h after the observed write"
-        if u["cached"] and not u["written"]:
+        lo, hi = _between(max(prior, key=lambda r: r["actual_ts"]), pw)  # from that write's call boundaries
+        since = f"{_range_h(lo, hi)} h after the observed write"
+        state, ttl = _state(pw, probe), _ttl_hours("12h")
+        if state == "full" and not u["written"]:
             out.append(f"{head}, {since}: on a live entry it read the entry and wrote nothing.")
-        elif u["cached"]:
-            out.append(f"{head}, {since}: it read the entry and wrote {u['written']:,} more tokens.")
-        elif u["written"] and age >= _ttl_hours("12h"):
+        elif state == "full":
+            out.append(f"{head}, {since}: it read the whole entry and wrote {u['written']:,} more tokens.")
+        elif state == "partial":
             out.append(
-                f"{head}, {since}, past the documented 12h minimum: the entry was gone (it may simply have expired) "
+                f"{head}, {since}: it read only part of the entry ({_cover(pw, probe)}), so this says nothing about "
+                "a prewarm on a whole live entry."
+            )
+        elif u["written"] and hi >= ttl:
+            past = "past" if lo >= ttl else "possibly past"
+            out.append(
+                f"{head}, {since}, {past} the documented 12h minimum: the entry was gone (it may simply have expired) "
                 "and the prewarm wrote a new one, so this says nothing about a prewarm on a live entry."
             )
         elif u["written"]:
@@ -838,8 +982,9 @@ def _live_prewarm(rows: list[dict[str, Any]]) -> list[str]:
 
 def _prewarm(records: list[dict[str, Any]]) -> list[str]:
     """Each S5 prewarm read against the S1 55k read of the same planned delay (live jitter keeps the pair), judged
-    on both actual ages: a hit and a miss differ only when the entry that hit was at least as old as the one that
-    missed; otherwise one shared lifetime between the two ages explains both."""
+    on both actual ages, each the range the call boundaries allow: a hit of the whole entry and a miss differ only
+    when the entry that hit was at least as old as the one that missed across those ranges; otherwise one shared
+    lifetime between the two ages explains both. A read that took only part of its entry is not counted."""
     out, kinds = [], []
     for d in PREWARM_DELAYS:
         pw = _rows(records, probe=f"S5-prewarm-{d:g}h", action="read")
@@ -852,16 +997,33 @@ def _prewarm(records: list[dict[str, Any]]) -> list[str]:
             f"planned {d:g}h: prewarmed entry read at {_h(pw)} [{_hit(pw)}], "
             f"normal write (S1, 55k) read at {_h(c)} [{_hit(c)}]"
         )
-        hit, miss = (pw, c) if pw["usage"]["cached"] else (c, pw)
+        states = {id(r): _state(r, records) for r in (pw, c)}
+        hit, miss = (pw, c) if states[id(pw)] == "full" else (c, pw)
         if any(r.get("retry") for r in records if r["probe"] in (pw["probe"], c["probe"])):
             kind, line = "unusable", line + " (not counted: a request was sent again after an interrupted attempt)."
-        elif not (_wrote(records, pw) and _wrote(records, c)) or _age(pw) is None or _age(c) is None:
+        elif not (_wrote(records, pw) and _wrote(records, c)) or _ages(pw) is None or _ages(c) is None:
             kind, line = "unusable", line + " (not counted: no billed original write was recorded)."
-        elif bool(pw["usage"]["cached"]) == bool(c["usage"]["cached"]) and abs(_age(pw) - _age(c)) > COMPARABLE_H:
-            kind, line = "unusable", line + f" (not counted: the same outcome more than {COMPARABLE_H:g} h apart)."
-        elif bool(pw["usage"]["cached"]) == bool(c["usage"]["cached"]):
-            kind, line = "agree", line + ": agree."
-        elif _age(hit) >= _age(miss):
+        elif partial := [r for r in (pw, c) if states[id(r)] == "partial"]:
+            kind, line = (
+                "unusable",
+                line
+                + (
+                    " (not counted: a read took only part of its entry: "
+                    + "; ".join(f"{r['probe']} {_cover(r, records)}" for r in partial)
+                    + ")."
+                ),
+            )
+        elif states[id(pw)] == states[id(c)]:
+            # the same outcome counts only when the two ages are comparable across all the call boundaries allow
+            lo, hi = _ages(pw)[0] - _ages(c)[1], _ages(pw)[1] - _ages(c)[0]
+            if -COMPARABLE_H <= lo and hi <= COMPARABLE_H:
+                kind, line = "agree", line + ": agree."
+            else:
+                kind, line = (
+                    "unusable",
+                    line + f" (not counted: the same outcome possibly more than {COMPARABLE_H:g} h apart).",
+                )
+        elif _ages(hit)[0] >= _ages(miss)[1]:
             kind, line = "differ", line + ": the older entry lived and the younger did not, so their lifetimes differ."
         else:
             kind, line = (
@@ -924,7 +1086,8 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
         for r in ok:
             if r["action"] != "tail":
                 continue
-            u, age = r["usage"], _age(r)
+            u, ages, state = r["usage"], _ages(r), _state(r, rows)
+            ttl = _ttl_hours("12h")
             out.append(
                 f"tail at {_h(r)}: cached {u['cached']:,}, written {u['written']:,}, uncached {r['uncached']:,}, "
                 f"cost ${r['cost_usd']:.6f}: "
@@ -935,17 +1098,21 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
                     if any(ts <= r["actual_ts"] for ts in lost)
                     else "no earlier write of the prefix was observed, so this cannot show whether a tail bills the "
                     "prefix again."
-                    if age is None
+                    if ages is None
+                    else f"it read only part of the prefix ({_cover(r, rows)}), so this cannot show whether a tail "
+                    "bills the prefix again."
+                    if state == "partial"
                     else "the prefix was not billed again as a write and the tail was billed as ordinary input."
-                    if u["cached"] and not u["written"]
+                    if state == "full" and not u["written"]
+                    else f"the whole prefix was read and {u['written']:,} more tokens were written after it."
+                    if state == "full"
                     else "nothing was read from or written to the cache."
-                    if not u["cached"] and not u["written"]
-                    else f"the prefix was written again {_h(r)} after its observed write, past the documented 12h "
-                    "minimum: it may simply have expired, so this does not show that appending a tail bills it again."
-                    if not u["cached"] and age >= _ttl_hours("12h")
+                    if not u["written"]
+                    else f"the prefix was written again {_h(r)} after its observed write, "
+                    f"{'past' if ages[0] >= ttl else 'possibly past'} the documented 12h minimum: it may simply have "
+                    "expired, so this does not show that appending a tail bills it again."
+                    if ages[1] >= ttl
                     else "the prefix was billed again as a write within the documented minimum."
-                    if not u["cached"]
-                    else "the prefix was read and something after it was written."
                 )
             )
     elif scenario == "S7":
@@ -966,10 +1133,10 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
                 f"cache; {len(sent) - len(parallel)} of {len(sent)} copies failed."
             )
         if sent and all("sent_ts" in r and "done_ts" in r for r in sent):
-            # Two copies overlapped only when their spans strictly intersect and were apart only when one returned
-            # strictly before the other went out; equal or touching times cannot tell.
+            # Two copies overlapped only when their spans share an interval of positive duration and were apart only
+            # when one returned strictly before the other went out; equal, touching or zero-length spans cannot tell.
             def pair(r: dict[str, Any], o: dict[str, Any]) -> bool | None:
-                if r["sent_ts"] < o["done_ts"] and o["sent_ts"] < r["done_ts"]:
+                if min(r["done_ts"], o["done_ts"]) - max(r["sent_ts"], o["sent_ts"]) > 0:  # a shared interval
                     return True
                 return False if r["done_ts"] < o["sent_ts"] or o["done_ts"] < r["sent_ts"] else None
 
@@ -979,8 +1146,8 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
             unknown = len(sent) - overlapped - apart
             out.append(
                 f"{overlapped} of {len(sent)} copies overlapped every other copy in time, {apart} did not overlap at "
-                f"least one other, and for {unknown} it is unknown (equal or touching send and return times cannot "
-                "show overlap); the send and return times are in the table."
+                f"least one other, and for {unknown} it is unknown (equal, touching or zero-length spans share no "
+                "measurable interval); the send and return times are in the table."
             )
         elif sent:
             out.append(
@@ -1044,11 +1211,11 @@ def write_report(run_dir: Path, state: dict[str, Any]) -> Path:
             cost = f"{r['cost_usd']:.6f}" if r.get("cost_usd") is not None else "n/a"
             cost += " (long tier)" if r.get("tier") == "long" else ""
             cost += " (estimate: billing unknown)" if r.get("cost_estimated") else ""
-            age = "n/a" if r["hours_after_write"] is None else f"{r['hours_after_write']:g}"
-            if r.get("after_lost") and r["hours_after_write"] is not None:
+            age = _age_text(r) or "n/a"
+            if r.get("after_lost") and age != "n/a":
                 age += " (from the last observed write; a lost attempt may have written later)"
             actual = r["actual_utc"]
-            if "sent_ts" in r and "done_ts" in r:  # a parallel copy: its own span, to the millisecond
+            if "sent_ts" in r and "done_ts" in r:  # the request's own span, to the millisecond
                 actual += f" (sent {_iso_ms(r['sent_ts'])}, returned {_iso_ms(r['done_ts'])})"
             result = _hit(r) + (" (replayed after an interrupted attempt)" if r.get("retry") else "")
             text += (

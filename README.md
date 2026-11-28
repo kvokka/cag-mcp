@@ -326,11 +326,12 @@ boundaries with explicit breakpoints: S3 writes the short prefix, then the long 
 S4 writes the long prefix in one piece and never the short one on its own; each canary read carries one breakpoint
 at the end of its own prefix. S3 and S4 each have two arms: A asks the short and the long prefix at the same time T,
 B asks the short prefix at 11 h and the long one at 13 h or 23 h. Arm A counts the canary as agreeing only when
-the short read hit and the long read read most of its input from the cache (its whole prefix, not only the short
-start), or neither did; each line shows both cached and input token counts. A pair counts only when both reads
-succeeded, every original write of the probe was recorded as billed (in S4 the long one) and no request of the probe
-was sent again after an interrupted attempt, and the two reads went out at most 300 s apart by their unrounded
-dispatch times (a pause or a budget stop between the two steps can part them); each line shows both actual read
+both reads read their whole entry, or neither did (see "whole entry" below); each line shows both cached and input
+token counts. A pair counts only when both reads
+succeeded, every original write of the probe was recorded as billed (in S4 the long one), no request of the probe
+was sent again after an interrupted attempt, neither read took only part of its entry, and the two reads ran at most
+300 s apart, measured as the widest distance their unrounded dispatch and return times allow (a pause, a budget stop
+or a slow request can part them); each line shows both actual read
 times, and a pair that fails this keeps its line, marked "not counted". Each agreeing pair says whether the long
 entry was live or gone. The report gives the number of counted pairs out of the four scheduled and recommends the
 short request as a stand-in only when all four were counted and agreed, with the long entry live at some pairs and
@@ -355,8 +356,25 @@ record carries the planned and the actual UTC time and the hours since the actua
 reads (a read that missed and wrote the entry again counts as a write; a write or prewarm step whose usage shows
 that it only read a live entry and wrote nothing is dated from the earlier write it read). That age is unavailable (`n/a` in the
 table) when no write of the probe was observed, for example when the write failed or its response carried no
-`usage`. The report compares ages from the unrounded timestamps (`actual_ts`, `write_ts`) and rounds them only for
-display. A row whose step was sent again after an interrupted attempt is marked "replayed" in the table. The age of
+`usage`. Every record also carries its call boundaries, `sent_ts` and `done_ts`, read from the run
+clock right before and after its client call, and those of the write of the entry it reads (`write_ts`,
+`write_done_ts`). The provider wrote or read somewhere within those boundaries, so an age is a range: from the write's
+return to the read's dispatch at the least, from the write's dispatch to the read's return at the most. The report
+compares unrounded ranges, and every inference from an age or an interval (lifetime, extension, prewarm, S6) must hold
+across the whole range; it rounds only for display, where the age shows as `a to b` when the range is wider than
+0.01 h (`hours_after_write` stays the dispatch-to-dispatch value). A lifetime read that hit or missed at an age range
+that spans the minimum counts neither as within it nor past it, and a miss that may lie within the minimum is
+reported as such, not as an early death.
+
+A read counts as having read its whole entry only when its cached tokens reach what the latest earlier observed write
+of its probe and prefix left in the cache (that request's cached plus written tokens); without such a write (an S4
+short read), its own cached plus written tokens stand for its prefix, since a request writes what it does not read. A
+read whose entry was not read has no cached tokens, or exactly what an earlier request of a shorter prefix of the
+probe left (the 5k start of an S3 long read). Any other read took only part of its entry: some cached tokens, or most
+of the input, are no evidence that the whole entry was read. Such a read keeps its raw usage in the table and its
+line, shows neither a live nor a gone entry, and is left out of the lifetime, the canary, the extension (also as the
+early read), the prewarm comparison and the S6 billing statement, with the tokens it read against what the write
+left. A row whose step was sent again after an interrupted attempt is marked "replayed" in the table. The age of
 every read of a probe that, at or before it, had such a replay or a failed request that may have reached the provider
 is marked, in the table and wherever the report lists it, as counted from the last observed write while a lost
 attempt may have written the entry later. A
@@ -382,39 +400,41 @@ cached, written and output tokens, estimated cost with its price tier) and state
 implies for warm-up, derived from the records. A conclusion needs its controls: that a read extends an entry (S2,
 and the B arms of S3 and S4) is stated only when, at an end point, both arms have a recorded, billed original write
 of the tested prefix, no request of either arm was sent again after an interrupted attempt (a lost request may have
-read or rewritten an entry), the trial's read at 11 h hit (without writing the entry again), its terminal read past
-the minimum TTL read most of its input from the cache (the whole long prefix, not only the short start before an
-earlier breakpoint), and its control's terminal read missed at an actual age at or up to 0.25 h before the trial's
-hit (a control that missed later fits one natural lifetime between the two ages); and no end point contradicts it.
+read or rewritten an entry), the trial's read at 11 h read its whole entry (without writing the entry again), its terminal read
+read its whole entry at an age range entirely past the minimum TTL, and its control's terminal read missed at an
+actual age at or up to 0.25 h before the trial's hit across both age ranges (a control that missed later fits one
+natural lifetime between the two ages); and no end point contradicts it.
 A control that lived as long, within 0.25 h, gives "does not show"; a trial whose terminal read missed less than
-one minimum TTL after the read at 11 h (measured between the two dispatch times, since in S3 the short and the
-long entry are written one after the other) gives "did not keep the entry", except in S3 and S4 when the short read
-went out a full minimum TTL or more after the long entry's observed write: then the long entry may already have been
+one minimum TTL after the read at 11 h (measured between the two reads' call boundaries, since in S3 the short and
+the long entry are written one after the other) gives "did not keep the entry", except in S3 and S4 when the short
+read may have run a full minimum TTL or more after the long entry's observed write: then the long entry may already have been
 gone when the short one was touched, and the end point names the delayed read and stays inconclusive; anything else (a missing write, a replayed
 request, a missing or failed control, ages too far apart, a miss a full TTL after the read) is reported as observed
 and the extension as inconclusive, since an entry that simply lives longer than the minimum
 gives the same hits. S5 pairs each prewarm read with the S1 55k read of the same planned delay (1, 11, 12.5 and
 14 h) and shows both actual delays. A pair counts only when both reads succeeded, both original writes (the prewarm
-and the S1 write) were recorded as billed, and neither probe was sent again after an interrupted attempt. A hit and a
-miss count as a difference only when the entry that hit was at least as old as the one that missed; when the entry
+and the S1 write) were recorded as billed, and neither probe was sent again after an interrupted attempt. A hit of the
+whole entry and a miss count as a difference only when the entry that hit was at least as old as the one that missed
+across both age ranges; when the entry
 that hit was younger, one shared lifetime between the two ages explains both and the pair is inconclusive. Two
-reads with the same outcome count as agreeing only when their actual ages are within 0.25 h of each other; further
+reads with the same outcome count as agreeing only when their actual ages are within 0.25 h of each other across both
+ranges; further
 apart, the pair keeps its line and is not counted (an entry may have lived past the younger age and not the older).
 "Did not match" needs a counted difference, "matched" needs all four pairs counted and agreeing, and anything else
 is reported as inconclusive. For the S5-live prewarm the report reads what it met from its own usage and the observed
-write before it: on a live entry (a read, no write), or past the documented minimum a new write that says nothing about
-a live entry, or within the minimum an entry that was gone. S6 gives each tail's usage and cost, says when a tail neither read nor wrote the cache,
+write before it: on a live entry (a read of the whole entry, no write), part of the entry, which says nothing about a whole
+live entry, or (possibly) past the documented minimum a new write that says nothing about a live entry, or within the
+minimum an entry that was gone. S6 gives each tail's usage and cost, says when a tail neither read nor wrote the cache,
 and makes no claim about the prefix being billed again when no earlier write of it was observed, or when a request of
 the probe was replayed after an interrupted attempt or failed after it may have reached the provider at or before
 that tail (the entry it read may come from the lost write); a tail that missed and wrote the prefix past the
 documented 12 h minimum is reported as a possibly expired prefix, not as a write caused by the tail. S7 reports only
 what the usage and the clock show: how many copies succeeded, failed, billed a write and read from the cache, and how
 many copies overlapped every other copy in time, how many did not overlap at least one other, and for how many this
-is unknown. Two copies overlapped only when their spans strictly intersect and were apart only when one returned
-strictly before the other went out; equal or touching times, and records without the times, leave it unknown. Each
-copy's record carries its own `sent_ts` and `done_ts`, read from the run clock right before and after its client
-call; its actual time is its own dispatch time, and
-the table shows both to the millisecond. When the parallel step was sent again after an interrupted attempt it says
+is unknown. Two copies overlapped only when their spans share an interval of positive duration and were apart only
+when one returned strictly before the other went out; equal, touching or zero-length spans (a zero-length span inside
+another one too), and records without the times, leave it unknown. Each copy's actual time is its own dispatch time,
+and the table shows every request's send and return time to the millisecond. When the parallel step was sent again after an interrupted attempt it says
 so (then it need not be a cold start). It draws no conclusion about how the provider handled the concurrent requests. S8 lists the usage of the request above 272,000 input tokens and the
 documented tier it was estimated at. The header gives the run's date and time in UTC, the mode, and the versions
 of cag-mcp, `openai`, `mcp`, Python, uv and Claude Code. A dry-run report is marked as such; its numbers come from
@@ -479,7 +499,7 @@ agent a reply without valid structured output or an error envelope that carries 
 non-zero) and the embeddings a naive-baseline row billed before it failed (the index it built is reused by the next
 question, so its cost stays in the comparison). When a row's billing is unknown (a connection error, a server error,
 a failed `claude -p` run without an envelope, or any response that carries no usage, which is recorded as unknown and
-never as zero), the cost is marked `known subtotal`; a provider refusal (4xx) counts as unbilled. A system with no known cost
+never as zero), the cost is marked `known subtotal` (and the tokens are a known subtotal too); a provider refusal (4xx) counts as unbilled. A system with no known cost
 shows `tokens only`, so a broken system never looks fast or cheap. The grep agent's cost
 is the one `claude -p` reports. The benchmark has no spend guard of its own.
 

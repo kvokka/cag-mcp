@@ -587,25 +587,53 @@ def _before(r: dict[str, Any], rows: list[dict[str, Any]]) -> list[dict[str, Any
     return [x for x in rows[:i] if x["probe"] == r["probe"] and "error" not in x]
 
 
-def _last_write(r: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """The usage of the latest request before `r` in `rows` that billed a write of `r`'s probe and prefix."""
-    writes = [x for x in _before(r, rows) if x["prefix_key"] == r["prefix_key"] and x["usage"]["written"]]
-    return writes[-1]["usage"] if writes else None
+def _plain(u: dict[str, Any]) -> int:
+    """A request's ordinary input: what it neither read from nor wrote to the cache."""
+    return u["input"] - u["cached"] - u["written"]
+
+
+def _least_plain(r: dict[str, Any], rows: list[dict[str, Any]]) -> int | None:
+    """The smallest ordinary input of any successful request (prewarms aside) with `r`'s tail, in the run (stamped
+    by `_mark_tail`) or else in `rows`. The tail is the same text on all of them and a request's ordinary input is
+    its tail plus whatever of its prefix it neither read nor wrote, so the tail is at most this number, and a request
+    whose ordinary input is larger did not reach its breakpoint."""
+    if "least_plain" in r:
+        return r["least_plain"]
+    tail = r["action"] == "tail"
+    plain = [
+        _plain(x["usage"])
+        for x in rows
+        if "error" not in x and x["action"] != "prewarm" and (x["action"] == "tail") == tail and "input" in x["usage"]
+    ]
+    return min(plain, default=None)
+
+
+def _mark_tail(records: list[dict[str, Any]]) -> None:
+    """Set `least_plain` (see `_least_plain`) on every successful record, from all of `records`."""
+    ok = [r for r in records if "error" not in r and "input" in r.get("usage", {})]
+    for r in ok:
+        r.pop("least_plain", None)
+    least = {tail: _least_plain({"action": "tail" if tail else "read"}, ok) for tail in (True, False)}
+    for r in ok:
+        r["least_plain"] = least[r["action"] == "tail"]
 
 
 def _coverage(r: dict[str, Any], rows: list[dict[str, Any]]) -> tuple[int | None, str]:
-    """The tokens up to `r`'s breakpoint that a whole-entry read takes, and where that number comes from; None when
-    nothing observed independently of `r`'s own cached tokens establishes it.
+    """The tokens up to `r`'s breakpoint that a whole-entry read takes, and where that number comes from; None (with
+    the reason) when nothing observed independently of `r`'s own cached tokens establishes it.
 
-    In order: what the latest earlier observed write of its probe and prefix in `rows` left in the cache (that
-    request's cached plus written tokens); its own cached plus written tokens when it wrote some (a request writes
-    what it does not read up to its breakpoint); else, for a prefix never written on its own (an S4 short read), its
-    input less the tail that an earlier observed write of the probe with the same tail measured (that write's input
-    less its cached and written tokens). A read that wrote nothing gives no measure of its own prefix.
+    In order: the most that an earlier observed write of its probe and prefix in `rows` left in the cache (that
+    request's cached plus written tokens: a later write that covers fewer tokens does not shrink the prefix); its own
+    cached plus written tokens when it wrote some (a request writes what it does not read up to its breakpoint);
+    else, for a prefix never written on its own (an S4 short read), its input less the tail that an earlier observed
+    write of the probe with the same tail measured (that write's ordinary input), but only when that write reached its
+    breakpoint: its ordinary input is no larger than that of any other request with the same tail (`_least_plain`).
+    A read that wrote nothing gives no measure of its own prefix.
     """
     u = r["usage"]
-    if (w := _last_write(r, rows)) is not None:
-        return w["cached"] + w["written"], "its observed write left"
+    mine = [x["usage"] for x in _before(r, rows) if x["prefix_key"] == r["prefix_key"] and x["usage"]["written"]]
+    if mine:
+        return max(w["cached"] + w["written"] for w in mine), "the largest observed write of its prefix left"
     if u["written"]:
         return u["cached"] + u["written"], "it read or wrote up to its breakpoint"
     same_tail = [
@@ -613,10 +641,15 @@ def _coverage(r: dict[str, Any], rows: list[dict[str, Any]]) -> tuple[int | None
         for x in _before(r, rows)
         if x["usage"]["written"] and (x["action"] == "tail") == (r["action"] == "tail") and "input" in x["usage"]
     ]
-    if same_tail and "input" in u:
-        tail = same_tail[-1]["input"] - same_tail[-1]["cached"] - same_tail[-1]["written"]
-        return u["input"] - tail, f"its prefix holds (its input of {u['input']:,} less a tail of {tail:,} tokens)"
-    return None, ""
+    if not (same_tail and "input" in u):
+        return None, "no observed write of the probe measures its prefix"
+    tail, least = _plain(same_tail[-1]), _least_plain(r, rows)
+    if least is None or tail > least:
+        return None, (
+            f"the write that would measure its tail left {tail:,} tokens as ordinary input, more than the {least:,} "
+            "of another request with the same tail, so it did not reach its breakpoint and measures no tail"
+        )
+    return u["input"] - tail, f"its prefix holds (its input of {u['input']:,} less a tail of {tail:,} tokens)"
 
 
 def _state(r: dict[str, Any], rows: list[dict[str, Any]]) -> str:
@@ -647,8 +680,7 @@ def _cover(r: dict[str, Any], rows: list[dict[str, Any]]) -> str:
     cover, source = _coverage(r, rows)
     if cover is None:
         return (
-            f"cached {u['cached']:,}, written {u['written']:,}; no observed write of the probe measures its prefix, so "
-            "whether it read the whole entry is unknown"
+            f"cached {u['cached']:,}, written {u['written']:,}; {source}, so whether it read the whole entry is unknown"
         )
     return f"cached {u['cached']:,} of the {cover:,} {source}, written {u['written']:,}"
 
@@ -1101,6 +1133,7 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
     """Plain statements derived from the records; no number in them is typed by hand."""
     records = rows if records is None else records
     _mark_lost(records)
+    _mark_tail(records)
     if rows is not records:
         _mark_lost(rows)
     ok = [r for r in rows if "error" not in r]
@@ -1136,7 +1169,7 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
             if r["action"] != "tail":
                 continue
             u, ages, state = r["usage"], _ages(r), _state(r, rows)
-            ttl = _ttl_hours("12h")
+            ttl, (cover, _) = _ttl_hours("12h"), _coverage(r, rows)
             out.append(
                 f"tail at {_h(r)}: cached {u['cached']:,}, written {u['written']:,}, uncached {r['uncached']:,}, "
                 f"cost ${r['cost_usd']:.6f}: "
@@ -1157,6 +1190,9 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
                     if state == "full"
                     else "nothing was read from or written to the cache."
                     if not u["written"]
+                    else f"it wrote {u['written']:,} tokens, less than the {cover:,} the largest observed write of the "
+                    "prefix left: a partial write, which does not show that a tail bills the whole prefix again."
+                    if u["written"] < cover  # never None here: a tail that wrote measures its own
                     else f"the prefix was written again {_h(r)} after its observed write, "
                     f"{'past' if ages[0] >= ttl else 'possibly past'} the documented 12h minimum: it may simply have "
                     "expired, so this does not show that appending a tail bills it again."

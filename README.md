@@ -370,11 +370,16 @@ that spans the minimum counts neither as within it nor past it, and a miss that 
 reported as such, not as an early death.
 
 A read counts as having read its whole entry only when its cached tokens reach the coverage of its prefix, measured
-independently of its own cached tokens: what the latest earlier observed write of its probe and prefix left in the
-cache (that request's cached plus written tokens); without such a write, its own cached plus written tokens when it
-wrote some (a request writes what it does not read up to its breakpoint); and for a read that wrote nothing (an S4
-short read, whose prefix is never written on its own), its input less the tail that an earlier observed write of the
-same probe and tail measured (that write's input less its cached and written tokens). A read that wrote nothing and
+independently of its own cached tokens: the most that an earlier observed write of its probe and prefix left in the
+cache (that request's cached plus written tokens; a later write that covers fewer tokens does not shrink the prefix);
+without such a write, its own cached plus written tokens when it wrote some (a request writes what it does not read up
+to its breakpoint); and for a read that wrote nothing (an S4 short read, whose prefix is never written on its own),
+its input less the tail that an earlier observed write of the same probe and tail measured (that write's ordinary
+input: its input less its cached and written tokens). That write measures the tail only when it reached its
+breakpoint: the tail is the same text on every request, so a write whose ordinary input is larger than that of any
+other successful request of the run with the same tail (prewarms aside) left some of its prefix uncached, and the
+short read's coverage is then reported as unknown. (A provider that caches in fixed-size blocks would leave a
+different remainder on each prefix, and the S4 short reads would then all be unknown.) A read that wrote nothing and
 has no such write has no measured coverage and is not counted as a whole-entry read. A read whose entry was not read
 has no cached tokens, or exactly what an earlier request of a shorter prefix of the probe left (the 5k start of an S3
 long read). Any other read is "not shown to have read its whole entry": some cached tokens, or most of the input, are
@@ -443,7 +448,9 @@ minimum an entry that was gone. S6 gives each tail's usage and cost, says when a
 and makes no claim about the prefix being billed again when no earlier write of it was observed, or when a request of
 the probe was replayed after an interrupted attempt or failed after it may have reached the provider at or before
 that tail (the entry it read may come from the lost write); a tail that missed and wrote the prefix past the
-documented 12 h minimum is reported as a possibly expired prefix, not as a write caused by the tail. S7 reports only
+documented 12 h minimum is reported as a possibly expired prefix, not as a write caused by the tail, and one that
+wrote fewer tokens than the largest observed write of the prefix left is reported as a partial write, which does not
+show that a tail bills the whole prefix again. S7 reports only
 what the usage and the clock show: how many copies succeeded, failed, billed a write and read from the cache, and how
 many copies overlapped every other copy in time, how many did not overlap at least one other, and for how many this
 is unknown. Two copies overlapped only when their spans share an interval of positive duration and were apart only

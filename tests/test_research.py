@@ -1275,8 +1275,8 @@ def test_a_partial_read_is_never_a_whole_entry_hit():
     s6 = [rec("S6", "write", 0, written=54_990), rec("S6", "tail", 0.5, cached=1_024, written=53_966, uncached=0)]
     line = next(x for x in research.implications("S6", s6) if x.startswith("tail"))
     assert (
-        "it is not shown to have read the whole prefix (cached 1,024 of the 54,990 its observed write left, "
-        "written 53,966)" in line
+        "it is not shown to have read the whole prefix (cached 1,024 of the 54,990 the largest observed write of its "
+        "prefix left, written 53,966)" in line
     )
     assert "the prefix was read" not in line
     s6[1]["usage"] |= {"cached": 54_990, "written": 0}  # the whole-prefix control
@@ -1291,7 +1291,8 @@ def test_a_partial_read_is_never_a_whole_entry_hit():
     for t in (1, 6):
         assert pair_line(lines, t).endswith(
             "a read is not shown to have taken its whole entry (not counted: the long read is not shown to have taken "
-            "its whole entry (cached 30,000 of the 50,000 its observed write left, written 25,000))."
+            "its whole entry (cached 30,000 of the 50,000 the largest observed write of its prefix left, "
+            "written 25,000))."
         )
     assert pair_line(lines, 18).endswith(": agree (both gone).")
     assert any("2 of 4 scheduled pairs" in x and "insufficient data" in x for x in lines)
@@ -1330,10 +1331,11 @@ def test_a_partial_early_read_or_a_slow_canary_read_counts_for_nothing():
     assert line.endswith("agree (both live) (not counted: the reads ran up to 600 s apart, more than 300 s).")
 
 
-def s4_runner(run_dir: Path, short_cached):
+def s4_runner(run_dir: Path, short_cached, shortfall: int = 0):
     """S4 against the fake, with every short read's usage replaced: `short_cached(input, prefix_tokens)` cached
     tokens and no write. `prefix_tokens` is the short prefix's size, measured as the provider would bill it: the
-    read's input less the tail that the probe's long write showed (its input less its cached and written tokens)."""
+    read's input less the tail that the probe's long write showed (its input less its cached and written tokens).
+    `shortfall`: each probe's long write reports that many fewer written tokens, left as ordinary input."""
     r, _ = runner(run_dir)
     create, tails = r.client._create, {}
 
@@ -1341,6 +1343,9 @@ def s4_runner(run_dir: Path, short_cached):
         out = create(**req)
         u, key = out.usage, req["prompt_cache_key"]
         d = u.input_tokens_details
+        if d.cache_write_tokens and key not in tails and "-S4" in key and shortfall:
+            d.cache_write_tokens -= shortfall
+            d.cache_write_tokens_details.ttl_12h_tokens -= shortfall
         if d.cache_write_tokens and key not in tails:
             tails[key] = u.input_tokens - d.cached_tokens - d.cache_write_tokens
         if "-S4" in key and tokens(req["input"][0]["content"][0]["text"]) < 10_000:  # a short read
@@ -1375,3 +1380,41 @@ def test_an_s4_short_read_needs_independent_evidence_that_it_read_its_whole_pref
     text = s4_runner(tmp_path / "miss", lambda inp, prefix: 0)
     line = next(x for x in text.splitlines() if x.startswith("- A, planned 1 h"))
     assert line.endswith("disagree.")
+
+
+def test_an_s4_long_write_short_of_its_breakpoint_measures_no_tail(tmp_path: Path):
+    # Each long write leaves 3,985 more tokens as ordinary input than any other request with the same tail, some of
+    # them its prefix; a short read that cached its input less that much would pass as a whole read if the long
+    # write's ordinary input were taken as the tail.
+    text = s4_runner(tmp_path / "short", lambda inp, prefix: prefix, shortfall=3_985)
+    for t in (1, 6):
+        line = next(x for x in text.splitlines() if x.startswith(f"- A, planned {t:g} h"))
+        assert "(not counted: the short read is not shown to have taken its whole entry" in line
+        assert "so it did not reach its breakpoint and measures no tail" in line
+    assert "stand in" not in text and "A: 0 of 4 scheduled pairs are complete and valid" in text
+    verdict = next(x for x in text.splitlines() if x.startswith("- B: end point 13 h"))
+    assert "the short read at 11 h is not shown to have read its whole entry" in verdict and "cannot tell" in verdict
+    assert "did not restart" not in text and "supports extension" not in text
+    assert "Extension is inconclusive" in text
+    # the control: a long write that reached its breakpoint measures the tail, and the same reads count
+    text = s4_runner(tmp_path / "whole", lambda inp, prefix: prefix)
+    for t in (1, 6):
+        assert next(x for x in text.splitlines() if x.startswith(f"- A, planned {t:g} h")).endswith(
+            "agree (both live)."
+        )
+
+
+def test_a_partial_tail_write_neither_rebills_nor_shrinks_the_prefix():
+    write = rec("S6", "write", 0, written=55_000, uncached=0)
+    rewrote = rec("S6", "tail", 0.5, written=1_024, uncached=0)  # wrote just 1,024 tokens
+    read = rec("S6", "tail", 1, cached=1_024, uncached=0)  # then read just those 1,024
+    lines = [x for x in research.implications("S6", [write, rewrote, read]) if x.startswith("tail")]
+    assert "it wrote 1,024 tokens, less than the 55,000 the largest observed write of the prefix left" in lines[0]
+    assert "billed again" not in lines[0]
+    assert "it is not shown to have read the whole prefix (cached 1,024 of the 55,000 the largest" in lines[1]
+    assert "the prefix was not billed again" not in lines[1]
+    # the controls: a tail that writes the whole prefix again, and one that reads all of it
+    rewrote["usage"]["written"], read["usage"]["cached"] = 55_000, 55_000
+    lines = [x for x in research.implications("S6", [write, rewrote, read]) if x.startswith("tail")]
+    assert "the prefix was billed again as a write within the documented minimum" in lines[0]
+    assert "the prefix was not billed again as a write" in lines[1]

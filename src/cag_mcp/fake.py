@@ -124,6 +124,7 @@ class FakeClient:
         if self.delay:
             time.sleep(self.delay)
         cached = tokens(hit) if hit else 0
+        head = bounds[-1][0] if bounds else full
         to_write = [(t, ttl) for t, ttl in bounds if len(t) > len(hit) and tokens(t) >= MIN_CACHEABLE_TOKENS]
         written = {"30m": 0, "12h": 0}
         done = cached
@@ -136,7 +137,8 @@ class FakeClient:
         body = {} if prewarm else self._answer(request, texts)
         output_text = json.dumps(body) if body else ""
         usage = ResponseUsage(
-            input_tokens=max(tokens(full), done),
+            # the cacheable text and the rest are counted apart, so the tail's tokens do not depend on the prefix
+            input_tokens=max(tokens(head) + (tokens(full[len(head) :]) if len(full) > len(head) else 0), done),
             input_tokens_details=InputTokensDetails(
                 cached_tokens=cached,
                 cache_write_tokens=written["30m"] + written["12h"],

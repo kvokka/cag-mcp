@@ -1,0 +1,7 @@
+{
+  "name": "cag-mcp",
+  "version": "0.1.0",
+  "description": "Answers questions about a project's documentation by Cache-Augmented Generation, with verified file:line citations.",
+  "author": { "name": "kvokka" },
+  "license": "MIT"
+}

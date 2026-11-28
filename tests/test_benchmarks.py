@@ -109,7 +109,7 @@ def test_an_undersized_corpus_is_reported_as_not_measuring_overlays(tmp_path: Pa
     assert "could not measure cached overlays" in report and "cache minimum" in report
     # no measured row: an edited level shows no metrics instead of those of fresh snapshots
     assert all(r["file_hit"] for r in later)
-    assert all(line.endswith("| 0/1 | n/a | n/a | n/a |") for line in level_rows(report, 5, 10, 25, 50))
+    assert all(line.endswith("| 0/1 | n/a | n/a | n/a | n/a |") for line in level_rows(report, 5, 10, 25, 50))
 
 
 def level_rows(report: str, *levels: int) -> list[str]:
@@ -120,11 +120,11 @@ def level_rows(report: str, *levels: int) -> list[str]:
 
 def test_an_edited_levels_metrics_count_only_its_measured_rows(tmp_path: Path):
     tokens = {"uncached": 10, "cached": 2000, "written": 0, "output": 5}
-    good = {"file_hit": True, "line_overlap": True, "verified_ratio": 1.0, "changed_percent": 5}
+    good = {"file_hit": True, "line_overlap": True, "verified_ratio": 1.0, "changed_percent": 5, "changed_fact": True}
     bad = {"file_hit": False, "line_overlap": False, "verified_ratio": 0.0, "changed_percent": 5}
     ok = {"snapshot": "s1", "overlay_bytes": 40, "tokens": tokens}
     rows = [
-        {"level": 0, "snapshot": "s1", "overlay_bytes": 0, "tokens": tokens, "tail_max_tokens": 300}
+        {"level": 0, "snapshot": "s1", "overlay_bytes": 0, "tokens": tokens, "base_tokens": 2000}
         | good
         | {"changed_percent": 0},
         {"level": 5} | ok | good,
@@ -132,8 +132,8 @@ def test_an_edited_levels_metrics_count_only_its_measured_rows(tmp_path: Path):
     ]
     (tmp_path / "corpus").mkdir()
     report = bench.write_report(tmp_path, tmp_path / "corpus", [], rows, ["cag:gpt-6-luna"], True).read_text()
-    assert level_rows(report, 5)[0] == "| 5 | 5 | 2 | 0 | 1/2 | 100% | 100% | 100% |"
-    assert level_rows(report, 0)[0].endswith("| base | 100% | 100% | 100% |")
+    assert level_rows(report, 5)[0] == "| 5 | 5 | 2 | 0 | 1/2 | 100% | 100% | 100% | 100% |"
+    assert level_rows(report, 0)[0].endswith("| base | 100% | 100% | 100% | n/a |")
     assert "| verified citations (mean of per-answer ratios) |" in report
 
 
@@ -143,7 +143,7 @@ def test_a_failed_level_0_or_a_drifting_row_is_not_a_measured_overlay():
     rows = [{"level": 0, "error": "provider down"}, {"level": 5} | ok]
     assert "level-0 request failed" in bench.check_overlay(rows)[0] and rows[1]["overlay_measured"] is False
     rows = [
-        {"level": 0, "snapshot": "s1", "overlay_bytes": 0, "tokens": tokens, "tail_max_tokens": 300},
+        {"level": 0, "snapshot": "s1", "overlay_bytes": 0, "tokens": tokens, "base_tokens": 2000},
         {"level": 5} | ok,
         {"level": 10} | ok | {"snapshot": "s2"},
         {"level": 25} | ok | {"overlay_bytes": 0},
@@ -156,40 +156,59 @@ def test_a_failed_level_0_or_a_drifting_row_is_not_a_measured_overlay():
     assert "nothing was read" in rows[4]["not_measured"]
     assert (
         rows[5]["not_measured"]
-        == "only part of the cached base was read (1,024 of the 2,000 prefix tokens level 0 wrote or read)"
+        == "only part of the cached base was read (1,024 of the 2,000 tokens the provider counts in its prefix)"
     )
 
 
-def test_an_overlay_base_not_shown_whole_counts_no_edited_row(tmp_path: Path):
-    # The fixture caches about 2,000 base tokens; here every write and read reports at most 1,024 of them, and the
-    # rest as uncached input. The most level 0 cached, 1,024, is then no evidence of the size of the base.
-    edits = bench.load_jsonl(FIXTURE / "edits.jsonl")
+def capped_client(cap: int, edited_only: bool = False) -> bench.BenchClient:
+    """The fixture's client with every cache read and write (with `edited_only`, those of requests that send an
+    overlay) capped at `cap` tokens, the rest reported as uncached input."""
     client = bench.BenchClient()
     create = client._create
 
     def capped(**req):
         out = create(**req)
+        if edited_only and len(req["input"]) < 3:  # the base, the question: no overlay
+            return out
         d = out.usage.input_tokens_details
-        d.cached_tokens = min(d.cached_tokens, 1_024)
+        d.cached_tokens = min(d.cached_tokens, cap)
         w = d.cache_write_tokens_details
-        d.cache_write_tokens = min(d.cache_write_tokens, 1_024)
-        w.ttl_12h_tokens, w.ttl_30m_tokens = min(w.ttl_12h_tokens, 1_024), min(w.ttl_30m_tokens, 1_024)
+        d.cache_write_tokens = min(d.cache_write_tokens, cap)
+        w.ttl_12h_tokens, w.ttl_30m_tokens = min(w.ttl_12h_tokens, cap), min(w.ttl_30m_tokens, cap)
         return out
 
-    client.responses = SimpleNamespace(create=capped)
-    rows = bench.run_overlay(tmp_path / "w", FIXTURE / "corpus", ["**/*.md"], edits, tmp_path, client, "")
+    client.responses.create = capped
+    return client
+
+
+@pytest.mark.parametrize("cap", [1_024, 1_512])
+def test_an_overlay_base_not_shown_whole_counts_no_edited_row(tmp_path: Path, cap: int):
+    # The fixture caches 2,012 base tokens; here every write and read reports at most `cap` of them, and the rest as
+    # uncached input (1,512: 500 uncached base tokens, fewer than a question's bytes and schema could pass for). The
+    # most level 0 cached is then no evidence of the size of the base; only the provider's count of the prefix is.
+    edits = bench.load_jsonl(FIXTURE / "edits.jsonl")
+    rows = bench.run_overlay(tmp_path / "w", FIXTURE / "corpus", ["**/*.md"], edits, tmp_path, capped_client(cap), "")
+    assert all(r["base_tokens"] == 2_012 for r in rows if r["level"] == 0)
     later = [r for r in rows if r["level"]]
-    assert all("error" not in r and r["tokens"]["cached"] == 1_024 for r in later)  # the raw usage is kept
+    assert all("error" not in r and r["tokens"]["cached"] == cap for r in later)  # the raw usage is kept
     assert not any(r["overlay_measured"] for r in later)
     assert all(r["not_measured"] == "no cached level-0 base" for r in later)
     (problem,) = bench.check_overlay(rows)
-    assert "no level-0 request is shown to have cached its whole prefix" in problem
+    assert "no level-0 request read or wrote as many tokens as the provider counts in the prefix alone" in problem
     report = bench.write_report(tmp_path, FIXTURE / "corpus", [], rows, ["cag:gpt-6-luna"], True).read_text()
     assert "could not measure cached overlays" in report
-    assert all(line.endswith("| 0/2 | n/a | n/a | n/a |") for line in level_rows(report, 5, 10, 25, 50))
+    assert all(line.endswith("| 0/2 | n/a | n/a | n/a | n/a |") for line in level_rows(report, 5, 10, 25, 50))
     # the control: the whole base, measured at every edited level
     rows = bench.run_overlay(tmp_path / "w2", FIXTURE / "corpus", ["**/*.md"], edits, tmp_path, bench.BenchClient(), "")
     assert bench.check_overlay(rows) == [] and all(r["overlay_measured"] for r in rows if r["level"])
+    # the control: the whole base at level 0, then edited reads of only `cap` of its 2,012 tokens
+    client = capped_client(cap, edited_only=True)
+    rows = bench.run_overlay(tmp_path / "w3", FIXTURE / "corpus", ["**/*.md"], edits, tmp_path, client, "")
+    assert bench.check_overlay(rows) == []
+    later = [r for r in rows if r["level"]]
+    assert all(f"only part of the cached base was read ({cap:,} of the 2,012" in r["not_measured"] for r in later)
+    report = bench.write_report(tmp_path, FIXTURE / "corpus", [], rows, ["cag:gpt-6-luna"], True).read_text()
+    assert all(line.endswith("| 0/2 | n/a | n/a | n/a | n/a |") for line in level_rows(report, 5, 10, 25, 50))
 
 
 def test_overlay_run_makes_no_warm_up_call(tmp_path: Path):
@@ -702,8 +721,12 @@ def test_padding_keeps_a_multiline_fact_whole_and_a_citation_of_it_overlaps(tmp_
             {"anchor": "Widget requires Python"},
             "is also part of its `old` text",
         ),
+        (  # the old fact left in place, with incidental text added as the anchor
+            {"new": "Widget requires Python 3.12 or newer. See the index.", "anchor": "See the index."},
+            "keeps the whole `old` text",
+        ),
     ],
-    ids=["no-op", "no-op-whitespace", "shared-anchor"],
+    ids=["no-op", "no-op-whitespace", "shared-anchor", "old-kept"],
 )
 def test_an_edit_that_does_not_change_the_scored_fact_is_refused_before_any_request(tmp_path: Path, change, message):
     edit = bench.load_jsonl(FIXTURE / "edits.jsonl")[0] | change
@@ -1033,3 +1056,28 @@ def test_a_live_benchmark_request_is_one_transport_attempt(tmp_path: Path, monke
     # 400 is unbilled, so it is
     assert len(sent) == 1 and "error" in row
     assert row["tokens_complete"] is complete and row["cost_complete"] is complete
+
+
+def test_a_stale_answer_quoting_text_both_versions_share_is_no_evidence_of_the_edit(tmp_path: Path):
+    # The genuine 3.12 to 3.13 edit; the model answers 3.12 and quotes the start of the line, which both versions
+    # share: the quote verifies and overlaps the edited line, but does not show the changed fact.
+    edits = bench.load_jsonl(FIXTURE / "edits.jsonl")[:1]
+    stale = {
+        "answer": "Widget requires Python 3.12.",
+        "answered": True,
+        "citations": [{"path": "docs/install.md", "quote": "Widget requires Python"}],
+    }
+    client = bench.BenchClient(answer=lambda request: stale)
+    rows = bench.run_overlay(tmp_path / "w", FIXTURE / "corpus", ["**/*.md"], edits, tmp_path, client, "")
+    later = [r for r in rows if r["level"]]
+    assert all(r["overlay_measured"] and r["line_overlap"] and r["verified_ratio"] == 1.0 for r in later)
+    assert not any(r["changed_fact"] for r in later)
+    report = bench.write_report(tmp_path, FIXTURE / "corpus", [], rows, ["cag:gpt-6-luna"], True).read_text()
+    assert all(line.endswith("| 1/1 | 100% | 100% | 100% | 0% |") for line in level_rows(report, 5, 10, 25, 50))
+    assert level_rows(report, 0)[0].endswith("| n/a |")
+    # the control: the fake's own answer quotes the edited line, 3.13 included
+    rows = bench.run_overlay(tmp_path / "w2", FIXTURE / "corpus", ["**/*.md"], edits, tmp_path, bench.BenchClient(), "")
+    later = [r for r in rows if r["level"]]
+    assert all("3.13" in r["answer"] and r["changed_fact"] for r in later)
+    report = bench.write_report(tmp_path, FIXTURE / "corpus", [], rows, ["cag:gpt-6-luna"], True).read_text()
+    assert all(line.endswith("| 1/1 | 100% | 100% | 100% | 100% |") for line in level_rows(report, 5, 10, 25, 50))

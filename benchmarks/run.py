@@ -38,7 +38,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from cag_mcp import citations, provider, reporting
+from cag_mcp import citations, provider, reporting, store
 from cag_mcp.corpus import attr, file_block, render_prefix, select
 from cag_mcp.engine import Engine
 from cag_mcp.fake import FakeClient
@@ -129,6 +129,22 @@ def score(q: dict[str, Any], result: dict[str, Any], expected: list[tuple[str, i
         c["path"] == p and s is not None and c["start"] <= e and s <= c["end"] for c in cited for p, s, e in expected
     )
     return {"file_hit": file_hit, "line_overlap": overlap, "verified_ratio": _ratio(result)}
+
+
+def cites_change(result: dict[str, Any], expected: list[tuple[str, int | None, int | None]], stale: str) -> bool:
+    """Whether an answer quotes the edited fact itself: a verified citation on the expected lines whose quote is not
+    in `stale`, the file with the original fact in its place. A quote both versions share (the unchanged start of the
+    edited line) verifies and overlaps those lines, but does not show that the answer reflects the edit."""
+    return bool(result.get("answered")) and any(
+        c.get("verified")
+        and c["path"] == p
+        and s is not None
+        and c["start"] <= e
+        and s <= c["end"]
+        and citations.locate(stale, c["quote"]) is None
+        for c in result.get("citations", [])
+        for p, s, e in expected
+    )
 
 
 def _ratio(result: dict[str, Any]) -> float | None:
@@ -617,8 +633,8 @@ def apply_edits(root: Path, files: dict[str, str], edits: list[dict], level: int
     `files` are the selected files of the copy at `root`; only those are written. Returns the new contents.
     Each edit's expected fact (`old` at level 0, `anchor` above) must resolve to the very text the edit replaced, or
     else the level is refused: a quote of an earlier copy of the same text would be scored as the edited fact. An edit
-    whose `new` text is its `old` one, or whose anchor is also part of the `old` text (whitespace normalized, as
-    citations match), is refused too: it would score the original fact as the edited one.
+    whose `new` text is its `old` one or keeps all of it, or whose anchor is also part of the `old` text (whitespace
+    normalized, as citations match), is refused too: it would score the original fact as the edited one.
     """
     new = dict(files)
     spans: dict[str, tuple[str, int, int]] = {}  # edit id -> (path, start, end) offsets of the text it put there
@@ -632,6 +648,10 @@ def apply_edits(root: Path, files: dict[str, str], edits: list[dict], level: int
         old, new_fact, anchor = (" ".join(e[k].split()) for k in ("old", "new", "anchor"))  # as citations match
         if new_fact == old:
             raise SystemExit(f"edit {e['id']}: its `new` text is its `old` text, so it changes no fact")
+        if old in new_fact:
+            raise SystemExit(
+                f"edit {e['id']}: its `new` text keeps the whole `old` text, so the original fact stays to be quoted"
+            )
         if level and anchor not in new_fact:
             raise SystemExit(f"edit {e['id']}: its anchor `{e['anchor']}` is not part of its `new` text")
         if anchor in old:
@@ -698,7 +718,7 @@ def run_overlay(
         selected = select(root, tuple(include), BENCH_EXCLUDE, respect_gitignore=False).files
         for level in OVERLAY_LEVELS:
             apply_edits(root, selected, edits, level)
-    rows = []
+    rows, sizes = [], {}  # sizes: snapshot id -> the provider's count of its prefix alone (`provider.prefix_tokens`)
     for level in OVERLAY_LEVELS:
         if (work / "corpus").exists():
             shutil.rmtree(work / "corpus")
@@ -710,18 +730,32 @@ def run_overlay(
         total = sum(len(t.encode()) for t in sys_.files.values())
         for e in edits:
             base = {"level": level, "changed_percent": round(100 * changed / total, 2), "edit": e["id"]}
-            # the most uncached input a request that read or wrote its whole prefix can report (the engine's tail)
-            base["tail_max_tokens"] = provider.tail_token_bound([f"Question: {e['question'].strip()}"], True)
+            # the file as it would read with the original fact instead of the edited one, all else equal; the first
+            # copy of the `new` text is the edit's own, as apply_edits refused an anchor that resolves earlier
+            stale = files[e["path"]].replace(e["new"], e["old"], 1) if level else None
             q = {"type": "direct", "expected": [{"path": e["path"], "anchor": e["anchor"] if level else e["old"]}]}
             started = time.monotonic()
             try:
                 r = eng.answer(e["question"])
             except Exception as ex:  # recorded, never counted as fast, cheap or right
                 billed = _billing(ex.usage, ex.cost_usd) if hasattr(ex, "usage") else {}  # answered, then unusable
-                rows.append(base | {"error": provider.redact(str(ex), key)} | billed | score(q, {"error": 1}, []))
+                rows.append(
+                    base
+                    | {"error": provider.redact(str(ex), key)}
+                    | billed
+                    | score(q, {"error": 1}, [])
+                    | ({"changed_fact": False} if level else {})
+                )
                 continue
+            if level == 0 and r["snapshot"] not in sizes:  # the size of the base, independent of any request's usage
+                snap = store.Snapshot(store.corpus_dir(work / "state", eng.project_root, "default") / r["snapshot"])
+                prefix_only = provider.build_request(
+                    model=ANSWER_MODELS[0], prefix=snap.prefix().decode(), tail=[], ttl="12h", effort=None
+                )
+                sizes[r["snapshot"]] = provider.prefix_tokens(client, prefix_only, key)
             rows.append(
                 base
+                | ({"base_tokens": sizes[r["snapshot"]]} if level == 0 else {})
                 | {
                     "seconds": round(time.monotonic() - started, 3),
                     "snapshot": r["snapshot"],
@@ -731,6 +765,7 @@ def run_overlay(
                 }
                 | _billing(r["usage"], r["cost_usd"])
                 | score(q, r, expected_ranges(q, files))
+                | ({"changed_fact": cites_change(r, expected_ranges(q, files), stale)} if level else {})
             )
     check_overlay(rows)
     with (out / "overlay.jsonl").open("w") as f:
@@ -742,11 +777,11 @@ def check_overlay(rows: list[dict]) -> list[str]:
     """Why the run cannot measure cached overlays, if it cannot; marks each later row `overlay_measured`.
 
     A later row measures an overlay only when level 0 succeeded on one snapshot that the provider cache holds, and
-    the row answered from that snapshot, sent an overlay and read the whole cached base: at least the prefix tokens
-    that level 0 wrote or read (cached plus written). A read of only part of the prefix is no answer from the base.
-    That number is the size of the base only when a level-0 request is shown to have read or written everything up
-    to its cache breakpoint: its uncached input fits in its question (`tail_max_tokens`, from
-    `provider.tail_token_bound`); otherwise every level-0 request may have cached as little, and the base is unknown.
+    the row answered from that snapshot, sent an overlay and read the whole cached base: at least `base_tokens`, the
+    provider's count of the snapshot's prefix alone (`provider.prefix_tokens`, an upper bound on the tokens up to the
+    cache breakpoint). A read of only part of the prefix is no answer from the base. The base is known only when a
+    level-0 request read or wrote that many tokens (cached plus written); the usage alone cannot show it, since the
+    same counters come from a whole prefix or a shorter cached span, so otherwise the base is unknown.
     """
     level0 = [r for r in rows if r["level"] == 0]
     ok0 = [r for r in level0 if "error" not in r]
@@ -761,13 +796,16 @@ def check_overlay(rows: list[dict]) -> list[str]:
         problems.append(
             "level 0 neither wrote nor read the provider cache (is the corpus below the provider's cache minimum?)"
         )
-    elif ok0 and not any(r["tokens"]["uncached"] <= r.get("tail_max_tokens", -1) for r in ok0):
+    elif ok0 and not any(
+        r.get("base_tokens") is not None and r["tokens"]["cached"] + r["tokens"]["written"] >= r["base_tokens"]
+        for r in ok0
+    ):
         problems.append(
-            "no level-0 request is shown to have cached its whole prefix (each left more uncached input than its "
-            "question can hold), so the size of the cached base is unknown"
+            "no level-0 request read or wrote as many tokens as the provider counts in the prefix alone (or the count "
+            "failed), so whether the whole base was cached is unknown"
         )
     base = None if problems or not ok0 else ok0[0]["snapshot"]
-    cover = max((r["tokens"]["cached"] + r["tokens"]["written"] for r in ok0), default=0) if base else 0
+    cover = next(r["base_tokens"] for r in ok0 if r.get("base_tokens") is not None) if base else 0
     for r in rows:
         if r["level"] == 0:
             continue
@@ -787,8 +825,8 @@ def check_overlay(rows: list[dict]) -> list[str]:
                 why.append("nothing was read from the provider cache")
             elif r["tokens"]["cached"] < cover:
                 why.append(
-                    f"only part of the cached base was read ({r['tokens']['cached']:,} of the {cover:,} prefix tokens "
-                    "level 0 wrote or read)"
+                    f"only part of the cached base was read ({r['tokens']['cached']:,} of the {cover:,} tokens the "
+                    "provider counts in its prefix)"
                 )
         r["overlay_measured"] = not why
         r.pop("not_measured", None)
@@ -921,17 +959,20 @@ def write_report(out: Path, corpus: Path, rows: list, overlay: list, systems: li
         text += (
             "## Overlay degradation (cag-mcp on gpt-6-luna)\n\nChanged % is measured on the selected files of the "
             "copy. Level 0 is the base; a later row counts as measured from the cached base when it answered from the "
-            "level-0 snapshot, sent an overlay and read the whole cached base (at least the prefix tokens level 0 "
-            "wrote or read, a size known only when a level-0 request left no more uncached input than its question "
-            "can hold). File hit, lines overlap and verified "
+            "level-0 snapshot, sent an overlay and read the whole cached base: at least the tokens the provider "
+            "counts in the base's prefix alone, a size known only when a level-0 request read or wrote that many "
+            "(cached plus written). File hit, lines overlap and verified "
             "citations of an edited level count only those measured rows (`n/a` when there are none); overlay.jsonl "
-            "keeps every row.\n\n"
+            "keeps every row. A quote that the original and the edited line share verifies and overlaps the expected "
+            "lines without showing the edit, so the last column counts only answers that quote text found in the "
+            "edited version alone (`n/a` at level 0, which changes nothing).\n\n"
         )
         if problems := check_overlay(overlay):
             text += "**This run could not measure cached overlays:** " + "; ".join(problems) + ".\n\n"
         text += (
             "| level % | changed % | questions | errors | from cached base + overlay | file hit | lines overlap "
-            "| verified citations (mean of per-answer ratios) |\n|---|---|---|---|---|---|---|---|\n"
+            "| verified citations (mean of per-answer ratios) | quotes the changed fact |\n"
+            "|---|---|---|---|---|---|---|---|---|\n"
         )
         for level in OVERLAY_LEVELS:
             rs = [r for r in overlay if r["level"] == level]
@@ -943,7 +984,8 @@ def write_report(out: Path, corpus: Path, rows: list, overlay: list, systems: li
             measured = "base" if level == 0 else f"{len(ms)}/{len(rs)}"
             text += (
                 f"| {level} | {changed} | {len(rs)} | {sum(1 for r in rs if 'error' in r)} | {measured} "
-                f"| {_pct([r['file_hit'] for r in ms])} | {_pct([r['line_overlap'] for r in ms])} | {verified} |\n"
+                f"| {_pct([r['file_hit'] for r in ms])} | {_pct([r['line_overlap'] for r in ms])} | {verified} "
+                f"| {'n/a' if level == 0 else _pct([r.get('changed_fact', False) for r in ms])} |\n"
             )
     report = out / "REPORT.md"
     report.write_text(text)

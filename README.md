@@ -571,20 +571,25 @@ harness tracks the lines of that replacement: padding never touches them, also w
 Every expected fact (the `old` text at level 0, `anchor` above it) must resolve, as a citation of it would, to the
 lines the edit replaced. Above level 0 the `anchor` must also be part of the edit's `new` text (whitespace
 normalized), so text that merely shares a line with the replacement is refused. An edit whose `new` text is its
-`old` text (whitespace normalized: padding alone would make every level look edited), or whose `anchor` is also part
-of its `old` text (a quote of the original fact would then match it), is refused too; when it is missing, or an earlier copy of the same text in the file comes first, the run
+`old` text (whitespace normalized: padding alone would make every level look edited) or keeps all of it (the
+original fact would stay in place beside added text), or whose `anchor` is also part of its `old` text (a quote of
+the original fact would then match it), is refused too; when it is missing, or an earlier copy of the same text in the file comes first, the run
 stops with the edit's id. All levels are checked before the first request. There is no
 warm-up call: the snapshot and cache written by the measured questions (or by level 0's own questions) are the base,
 and every later level should answer from that snapshot with the edits in the overlay. The harness checks it: level 0
 must succeed on one snapshot that wrote or read the provider cache, and a later row counts as measured only when it
-answered from that snapshot, sent an overlay and read the whole cached base, at least the prefix tokens level 0
-wrote or read (a read of part of the prefix is no answer from the base; a response without usage proves neither).
-That number is the size of the base only when some level-0 request is shown to have cached everything up to its
-breakpoint: its uncached input fits in its question (the question's bytes and those of the answer schema, as a token
-is at least one byte, plus the 256-token slack of the research rule above; `tail_max_tokens` on each row).
-Otherwise the run reports that it could not measure cached overlays and every edited level shows `n/a`. The report gives the count per level, computes
-an edited level's file hit, lines overlap and verified citations from its measured rows only (`n/a` when there are
-none; `overlay.jsonl` keeps every row) and says plainly when the run could not measure cached overlays, for example when level 0 failed or the corpus is below the
+answered from that snapshot, sent an overlay and read the whole cached base (a read of part of the prefix is no
+answer from the base; a response without usage proves neither). The size of the base is the provider's count of the
+snapshot's prefix alone (`base_tokens` on each level-0 row, from `responses.input_tokens.count` as in the research
+rule above), and it counts only when some level-0 request read or wrote that many tokens (cached plus written): the
+usage alone cannot tell a whole base from a shorter cached span. Otherwise the run reports that it could not measure
+cached overlays and every edited level shows `n/a`; the rows keep their raw usage. The report gives the count per
+level, computes an edited level's file hit, lines overlap and verified citations from its measured rows only (`n/a`
+when there are none; `overlay.jsonl` keeps every row), and beside them the share of measured answers that quote the
+changed fact: a verified citation on the expected lines whose quote is not in the file as it would read with the
+original fact in place (`changed_fact` on each edited row; `n/a` at level 0). A quote the two versions share, such as
+the unchanged start of the edited line, verifies and overlaps the lines, so it scores in the other columns, but it
+does not show that the answer reflects the edit and says plainly when the run could not measure cached overlays, for example when level 0 failed or the corpus is below the
 provider's cache minimum.
 
 Results go to `benchmarks/results/<UTC date>/` or `--out`, which must lie outside the corpus (the harness refuses it

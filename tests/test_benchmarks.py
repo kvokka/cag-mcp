@@ -699,13 +699,18 @@ def test_results_go_outside_the_corpus_and_hold_only_one_runs_artifacts(tmp_path
 
 
 @pytest.mark.parametrize("system", ["cag:gpt-6-luna", "full-nocache:gpt-6-luna"])
-def test_a_billed_malformed_answer_keeps_its_usage_and_stays_out_of_latency(tmp_path: Path, system: str):
+@pytest.mark.parametrize(
+    ("body", "why"),
+    [({}, "no valid JSON"), ({"answer": "x", "answered": True, "citations": 42}, "does not match the schema")],
+    ids=["empty", "wrong-shape"],
+)
+def test_a_billed_malformed_answer_keeps_its_usage_and_stays_out_of_latency(tmp_path: Path, system, body, why):
     sys_ = _systems(tmp_path)
     default, sent = sys_.client._answer, []
 
-    def malformed_once(request, texts):  # the first request is billed as usual but its answer is empty
+    def malformed_once(request, texts):  # the first request is billed as usual but its answer is unusable
         sent.append(request)
-        return {} if len(sent) == 1 else default(request, texts)
+        return body if len(sent) == 1 else default(request, texts)
 
     sys_.client._answer = malformed_once
 
@@ -714,16 +719,16 @@ def test_a_billed_malformed_answer_keeps_its_usage_and_stays_out_of_latency(tmp_
 
     q = {"id": "q", "type": "direct", "question": "Which Python version does Widget require?", "expected": []}
     first, second = bench.run_questions(sys_, [system], [q, q | {"id": "q2"}], tmp_path, no_judge)
-    assert "no valid JSON" in first["error"] and "error" not in second and len(sent) == 2
-    assert first["billing_complete"] and first["cost_usd"] > 0
+    assert why in first["error"] and "error" not in second and len(sent) == 2
+    assert first["tokens_complete"] and first["cost_complete"] and first["cost_usd"] > 0
     assert sum(first["tokens"][k] for k in ("uncached", "cached", "written")) > 0
     (t,) = bench.summary([first, second], [system])
     for k in ("uncached", "cached", "written", "output"):
         assert t["tokens"][k] == first["tokens"][k] + second["tokens"][k]
     assert t["cost_usd"] == pytest.approx(first["cost_usd"] + second["cost_usd"], abs=1e-6)
-    assert not t["cost_partial"] and t["median_seconds"] == second["seconds"]
+    assert not t["cost_partial"] and not t["tokens_partial"] and t["median_seconds"] == second["seconds"]
     report = bench.write_report(tmp_path, tmp_path, [first, second], [], [system], True).read_text()
-    assert f"| {t['cost_usd']:.4f} |" in report and "known subtotal |" not in report
+    assert f"| complete | {t['cost_usd']:.4f} |" in report and "known subtotal |" not in report
 
 
 def test_an_answerability_only_correction_is_logged_and_counted_as_a_change(tmp_path: Path):
@@ -785,7 +790,7 @@ def test_a_billed_failed_grep_reply_keeps_its_usage(tmp_path: Path, monkeypatch,
     monkeypatch.setattr(bench.subprocess, "run", run)
     q = {"id": "q", "type": "direct", "question": "Which Python version does Widget require?", "expected": []}
     bad, good = bench.run_questions(sys_, ["grep:haiku"], [q, q | {"id": "q2"}], tmp_path, no_judge)
-    assert "error" in bad and bad["billing_complete"] and bad["cost_usd"] == 0.002
+    assert "error" in bad and bad["tokens_complete"] and bad["cost_complete"] and bad["cost_usd"] == 0.002
     assert bad["tokens"] == {"uncached": 400, "cached": 0, "written": 0, "output": 20}
     (t,) = bench.summary([bad, good], ["grep:haiku"])
     assert t["tokens"]["uncached"] == 412 and t["cost_usd"] == pytest.approx(0.0143)
@@ -808,12 +813,55 @@ def test_a_failed_response_without_usage_makes_the_cost_a_known_subtotal(tmp_pat
     sys_.client.responses = type("R", (), {"create": staticmethod(no_usage_once)})()
     q = {"id": "q", "type": "direct", "question": "Which Python version does Widget require?", "expected": []}
     bad, good = bench.run_questions(sys_, [system], [q, q | {"id": "q2"}], tmp_path, no_judge)
-    assert "error" in bad and bad["billing_complete"] is False and "tokens" not in bad and "cost_usd" not in bad
+    assert "error" in bad and "tokens" not in bad and "cost_usd" not in bad
+    assert bad["tokens_complete"] is False and bad["cost_complete"] is False
     (t,) = bench.summary([bad, good], [system])
     assert t["cost_partial"] and t["cost_usd"] == pytest.approx(good["cost_usd"], abs=1e-6)
     assert t["tokens"]["uncached"] == good["tokens"]["uncached"] and t["median_seconds"] == good["seconds"]
     report = bench.write_report(tmp_path, tmp_path, [bad, good], [], [system], True).read_text()
-    assert f"| {t['cost_usd']:.4f} (known subtotal) |" in report
+    assert t["tokens_partial"] and f"| known subtotal | {t['cost_usd']:.4f} (known subtotal) |" in report
+
+
+def test_a_priced_failure_keeps_its_dollars_beside_a_reply_without_a_price(tmp_path: Path, monkeypatch):
+    sys_ = _systems(tmp_path)
+    answer = {"answer": "3.12", "answered": True, "citations": []}
+    priced = ENVELOPE | {"usage": {"input_tokens": 400, "output_tokens": 20}, "total_cost_usd": 0.002}
+    unpriced = ENVELOPE | {"structured_output": answer, "total_cost_usd": None}
+    cost_only = ENVELOPE | {"is_error": True, "subtype": "error_during_execution", "total_cost_usd": 0.003}
+    cost_only.pop("usage")
+    run = FakeRun((0, json.dumps(priced), ""), (0, json.dumps(unpriced), ""), (1, json.dumps(cost_only), ""))
+    monkeypatch.setattr(bench.subprocess, "run", run)
+    q = {"id": "q", "type": "direct", "question": "Which Python version does Widget require?", "expected": []}
+    qs = [q, q | {"id": "q2"}, q | {"id": "q3"}]
+    bad, good, env = bench.run_questions(sys_, ["grep:haiku"], qs, tmp_path, no_judge)
+    assert "error" in bad and bad["cost_usd"] == 0.002 and bad["tokens_complete"] and bad["cost_complete"]
+    assert "cost_usd" not in good and good["tokens_complete"] and good["cost_complete"] is False
+    assert "error" in env and env["cost_usd"] == 0.003 and env["cost_complete"] and "tokens" not in env
+    assert env["tokens_complete"] is False
+    (t,) = bench.summary([bad, good, env], ["grep:haiku"])
+    assert t["cost_usd"] == pytest.approx(0.005) and t["cost_partial"]  # the unpriced reply's dollars are unknown
+    assert t["tokens_partial"] and t["tokens"]["uncached"] == 400 + good["tokens"]["uncached"]
+    assert t["median_seconds"] == good["seconds"]
+    monkeypatch.undo()  # the report's own git call
+    report = bench.write_report(tmp_path, tmp_path, [bad, good, env], [], ["grep:haiku"], True).read_text()
+    assert "| known subtotal | 0.0050 (known subtotal) |" in report
+
+
+def test_a_billed_overlay_failure_keeps_its_usage(tmp_path: Path):
+    client = bench.BenchClient()
+    default, sent = client._answer, []
+
+    def empty_on_edited(request, texts):  # the first edited-level request is billed but answers nothing
+        sent.append(request)
+        return {} if len(sent) == 2 else default(request, texts)
+
+    client._answer = empty_on_edited
+    edits = bench.load_jsonl(FIXTURE / "edits.jsonl")[:1]
+    rows = bench.run_overlay(tmp_path / "w", FIXTURE / "corpus", ["**/*.md"], edits, tmp_path, client, "")
+    failed = rows[1]
+    assert failed["level"] > 0 and "no valid JSON" in failed["error"] and failed["not_measured"] == "the request failed"
+    assert failed["tokens_complete"] and failed["cost_complete"] and failed["cost_usd"] > 0
+    assert failed["tokens"]["cached"] + failed["tokens"]["uncached"] > 0 and "seconds" not in failed
 
 
 def test_an_anchor_outside_the_replacement_is_refused_before_any_request(tmp_path: Path):

@@ -164,21 +164,28 @@ def _usage_dict(u: provider.Usage) -> dict[str, int]:
 
 
 def _billing(usage: provider.Usage | None, cost: float | None) -> dict[str, Any]:
-    """A request's billing for its row; `billing_complete` is false when the response carried no usage."""
-    if usage is None:
-        return {"billing_complete": False}
-    return {"tokens": _usage_dict(usage), "cost_usd": cost, "billing_complete": True}
+    """A request's billing for its row. Token counts and dollars are known independently: `tokens` and `cost_usd`
+    are present only when known, and `tokens_complete` / `cost_complete` say whether the row's whole billing is."""
+    out: dict[str, Any] = {"tokens_complete": usage is not None, "cost_complete": cost is not None}
+    if usage is not None:
+        out["tokens"] = _usage_dict(usage)
+    if cost is not None:
+        out["cost_usd"] = cost
+    return out
 
 
 def _with_embeddings(billing: dict[str, Any], tokens: int) -> dict[str, Any]:
     """A naive-baseline row's billing plus the embeddings it paid for; with no generation billing, theirs alone."""
     cost = provider.embedding_cost_usd(tokens)
-    gen = billing.get("cost_usd", 0.0)
-    return billing | {
+    known = [c for c in (billing.get("cost_usd"), cost) if c is not None]
+    out = billing | {
         "tokens": billing.get("tokens", {}) | {"embedding": tokens},
-        "cost_usd": None if None in (gen, cost) else gen + cost,
+        "tokens_complete": billing.get("tokens_complete", False),  # no generation billing: its part is unknown
+        "cost_complete": billing.get("cost_complete", False) and cost is not None,
         "embedding_cost_usd": cost,
     }
+    out.pop("cost_usd", None)
+    return out | ({"cost_usd": sum(known)} if known else {})
 
 
 class Systems:
@@ -353,17 +360,18 @@ def claude_args(model: str, schema: dict[str, Any]) -> list[str]:
 
 
 def claude_billing(envelope: dict[str, Any]) -> dict[str, Any]:
-    """What a `claude -p` reply billed, for its row: unknown (`billing_complete` false) without its usage."""
-    usage = envelope.get("usage")
-    if not isinstance(usage, dict):
-        return {"billing_complete": False}
-    tokens = {
-        "uncached": usage.get("input_tokens", 0),
-        "cached": usage.get("cache_read_input_tokens", 0),
-        "written": usage.get("cache_creation_input_tokens", 0),
-        "output": usage.get("output_tokens", 0),
-    }
-    return {"tokens": tokens, "cost_usd": envelope.get("total_cost_usd"), "billing_complete": True}
+    """What a `claude -p` reply billed, for its row: its token usage and its dollar amount, each read on its own."""
+    usage, cost = envelope.get("usage"), envelope.get("total_cost_usd")
+    known = isinstance(cost, int | float) and not isinstance(cost, bool)
+    out: dict[str, Any] = {"tokens_complete": isinstance(usage, dict), "cost_complete": known}
+    if isinstance(usage, dict):
+        out["tokens"] = {
+            "uncached": usage.get("input_tokens", 0),
+            "cached": usage.get("cache_read_input_tokens", 0),
+            "written": usage.get("cache_creation_input_tokens", 0),
+            "output": usage.get("output_tokens", 0),
+        }
+    return out | ({"cost_usd": float(cost)} if known else {})
 
 
 def structured(envelope: dict[str, Any]) -> dict[str, Any]:
@@ -541,8 +549,9 @@ def run_questions(sys_: Systems, systems: list[str], questions: list[dict], out:
                 except Exception as e:  # one failing system or question must not end the run
                     result = {"error": provider.redact(str(e), sys_.key), "citations": []}
                     result |= getattr(e, "incurred", {})  # usage billed before the failure
-                    # complete when the failed request's usage is known or the provider refused it unbilled
-                    result["billing_complete"] = bool(result.get("billing_complete") or getattr(e, "unbilled", False))
+                    # complete when the failed request's billing is known or the provider refused it unbilled
+                    for k in ("tokens_complete", "cost_complete"):
+                        result[k] = bool(result.get(k) or getattr(e, "unbilled", False))
                 exp = expected_ranges(q, sys_.files)
                 row = {"system": system, "label": LABELS.get(system, system), "question": q["id"], "type": q["type"]}
                 row |= result | {"original": score(q, result, exp)}
@@ -689,7 +698,8 @@ def run_overlay(
             try:
                 r = eng.answer(e["question"])
             except Exception as ex:  # recorded, never counted as fast, cheap or right
-                rows.append(base | {"error": provider.redact(str(ex), key)} | score(q, {"error": 1}, []))
+                billed = _billing(ex.usage, ex.cost_usd) if hasattr(ex, "usage") else {}  # answered, then unusable
+                rows.append(base | {"error": provider.redact(str(ex), key)} | billed | score(q, {"error": 1}, []))
                 continue
             rows.append(
                 base
@@ -766,13 +776,14 @@ TOKEN_COLUMNS = ("uncached", "cached", "written", "output", "embedding")
 def summary(rows: list[dict], systems: list[str]) -> list[dict]:
     """Accuracy over every row (a failed row is wrong); time over the rows that succeeded; tokens and cost over the
     usage every row is known to have billed (a failed row's too: a malformed answer's request, the naive baseline's
-    embeddings). `cost_partial`: some row's billing is unknown (a failed request, or a response without usage), so
-    the cost is a known subtotal."""
+    embeddings). Dollars and token counts are summed separately over the rows that know them: `cost_partial` /
+    `tokens_partial` say that some row's dollars / token counts are unknown (a failed request, a response without
+    usage, a reply without a price), so the sum is a known subtotal."""
     out = []
     for system in systems:
         rs = [r for r in rows if r["system"] == system]
         ok = [r for r in rs if "error" not in r]
-        costs = [r["cost_usd"] for r in rs if "cost_usd" in r]  # a row whose billing is unknown carries none
+        costs = [r["cost_usd"] for r in rs if r.get("cost_usd") is not None]  # a row whose cost is unknown has none
         out.append(
             {
                 "system": LABELS.get(system, system),
@@ -785,8 +796,9 @@ def summary(rows: list[dict], systems: list[str]) -> list[dict]:
                 },
                 "median_seconds": statistics.median(r["seconds"] for r in ok) if ok else None,
                 "tokens": {k: sum(r.get("tokens", {}).get(k, 0) for r in rs) for k in TOKEN_COLUMNS},
-                "cost_usd": None if not costs or None in costs else round(sum(costs), 6),
-                "cost_partial": any(not r.get("billing_complete", "error" not in r) for r in rs),
+                "tokens_partial": any(not r.get("tokens_complete") for r in rs),
+                "cost_usd": round(sum(costs), 6) if costs else None,
+                "cost_partial": any(not r.get("cost_complete") for r in rs),
             }
         )
     return out
@@ -837,14 +849,15 @@ def write_report(out: Path, corpus: Path, rows: list, overlay: list, systems: li
         "## Accuracy and cost\n\nEvery metric twice: against the original golden set and the adjudicated one. "
         "A failed row counts as wrong; time covers only the rows that succeeded, tokens and cost what every row is "
         "known to have billed, a failed row's too: the usage of a request whose answer was unusable and the "
-        "embeddings of a naive-baseline row (`tokens only` when no cost is known or a price is unknown, `known "
-        "subtotal` when some request's billing is unknown, a response without usage included, which makes its tokens "
-        "a known subtotal too). The naive baseline's cost includes its embeddings: the index is embedded once, within "
+        "embeddings of a naive-baseline row. Dollars and token counts are read and summed separately: `known "
+        "subtotal` in the cost column when some row's dollar amount is unknown (a failed request, a response without "
+        "usage, a model or reply without a price), `tokens only` when no row has one; the token-counts column says "
+        "`known subtotal` when some row's usage is unknown. The naive baseline's cost includes its embeddings: the index is embedded once, within "
         "its first question, and counted there even when that question fails.\n\n"
     )
     text += "| system | questions | errors | file hit (orig / adj) | lines overlap (orig / adj) | median s | "
-    text += "uncached | cached | written | output | embedding | cost $ |\n"
-    text += "|---|---|---|---|---|---|---|---|---|---|---|---|\n"
+    text += "uncached | cached | written | output | embedding | token counts | cost $ |\n"
+    text += "|---|---|---|---|---|---|---|---|---|---|---|---|---|\n"
     for t in table:
         tok = t["tokens"]
         cost = "tokens only" if t["cost_usd"] is None else f"{t['cost_usd']:.4f}"
@@ -855,7 +868,7 @@ def write_report(out: Path, corpus: Path, rows: list, overlay: list, systems: li
             f"| {t['original_file_hit']} / {t['adjudicated_file_hit']} "
             f"| {t['original_line_overlap']} / {t['adjudicated_line_overlap']} | {median} | "
             + " | ".join(f"{tok[k]:,}" for k in TOKEN_COLUMNS)
-            + f" | {cost} |\n"
+            + f" | {'known subtotal' if t['tokens_partial'] else 'complete'} | {cost} |\n"
         )
     text += "\n" + chart(table, out / "accuracy.png") + "\n\n"
     verdicts = load_jsonl(out / "adjudication.jsonl") if (out / "adjudication.jsonl").is_file() else []

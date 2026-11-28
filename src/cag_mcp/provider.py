@@ -205,13 +205,22 @@ def parse_answer(response: Any) -> dict[str, Any]:
         data = json.loads(response.output_text)
     except (TypeError, ValueError):
         raise ProviderError("the model returned no valid JSON answer") from None
-    if not isinstance(data, dict) or not isinstance(data.get("answer"), str):
+    citations = data.get("citations", []) if isinstance(data, dict) else None
+    if not (
+        isinstance(data, dict)
+        and isinstance(data.get("answer"), str)
+        and isinstance(data.get("answered", True), bool)
+        and isinstance(citations, list)
+        and all(
+            isinstance(c, dict) and isinstance(c.get("path"), str) and isinstance(c.get("quote"), str)
+            for c in citations
+        )
+    ):  # a schema violation is the provider's failure, raised as one so a caller keeps the request's billing
         raise ProviderError("the model returned an answer that does not match the schema")
-    citations = [c for c in data.get("citations") or [] if isinstance(c, dict)]
     return {
         "answer": data["answer"],
-        "answered": bool(data.get("answered", True)),
-        "citations": [{"path": str(c.get("path", "")), "quote": str(c.get("quote", ""))} for c in citations],
+        "answered": data.get("answered", True),
+        "citations": [{"path": c["path"], "quote": c["quote"]} for c in citations],
     }
 
 

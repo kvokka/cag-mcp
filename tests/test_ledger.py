@@ -171,3 +171,33 @@ def test_writes_without_the_ttl_split_are_billed_at_their_own_request_ttl(engine
     lg = snap.record(Usage(input=10_000, written=10_000), False, "12h", 40_000, now=2.0)
     assert (lg.tokens["written_30m"], lg.tokens["written_12h"], lg.ttl) == (10_000, 10_000, "12h")
     assert "estimated cost $0.0037" in engine.status()  # 0.00375 in binary floating point; $0.0050 before
+
+
+def test_a_response_without_usage_leaves_the_cache_evidence_and_mismatch_counts_alone(engine, fake):
+    from types import SimpleNamespace
+
+    engine.ask("How do I install?")  # writes the entry
+    healthy = fake.responses.create
+
+    def without_usage(**request):
+        r = healthy(**request)
+        return SimpleNamespace(id=r.id, output_text=r.output_text, usage=None)
+
+    fake.responses = SimpleNamespace(create=without_usage)
+    result = engine.answer("Who approves a hotfix?")  # the live entry is read, but the response does not say so
+    assert result["usage"] is None and result["cost_usd"] is None
+    text = engine.status()
+    assert "2 requests" in text and "usage unknown (none reported)" in text
+    assert "predicted alive but nothing read 0, predicted expired but read 0" in text
+    assert "(a known subtotal: 1 requests reported no usage)" in text
+    (snap,) = store.snapshots(
+        store.corpus_dir(engine._config().corpora["default"].state_dir, engine.project_root, "default")
+    )
+    lg = snap.ledger()
+    assert lg.tokens["cached"] == 0 and lg.last_read is None and lg.requests_without_usage == 1
+
+    fake.responses = SimpleNamespace(create=healthy)
+    fake.cache.clear()  # control: a response whose usage reports the miss counts it
+    engine.ask("Who approves a hotfix?")
+    text = engine.status()
+    assert "predicted alive but nothing read 1" in text and "usage unknown" not in text

@@ -75,6 +75,7 @@ class Ledger:
     last_request: dict[str, int] = field(default_factory=dict)
     mismatch_alive_not_read: int = 0
     mismatch_dead_but_read: int = 0
+    requests_without_usage: int = 0  # completed requests whose response carried no usage: tokens are a subtotal
     pinned: bool = False  # set by `rebuild`: the next question from a matching checkout uses this snapshot
 
     def ratio(self) -> float:
@@ -127,10 +128,18 @@ class Snapshot:
             _write_json(self.path / "ledger.json", asdict(ledger))
         return ledger
 
-    def record(self, usage: Usage, predicted_alive: bool, ttl: str, sent_bytes: int, now: float) -> Ledger:
-        """Update the ledger from the `usage` of one request."""
+    def record(self, usage: Usage | None, predicted_alive: bool, ttl: str, sent_bytes: int, now: float) -> Ledger:
+        """Update the ledger from the `usage` of one request. With `usage` None (the response carried none) only
+        the request is counted: the cache evidence, the tokens and the mismatch counts are left alone."""
 
         def change(lg: Ledger) -> None:
+            if usage is None:
+                lg.last_used = lg.last_request_at = now
+                lg.pinned = False
+                lg.requests += 1
+                lg.requests_without_usage += 1
+                lg.last_request = {}  # unknown
+                return
             if lg.bytes_per_token is None and usage.input:
                 lg.bytes_per_token = sent_bytes / usage.input
             if usage.written:

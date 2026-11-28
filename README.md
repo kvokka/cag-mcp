@@ -258,6 +258,9 @@ completed request across the corpus's snapshots, also right after `rebuild` made
   `cache_read_extends_ttl` is true. A snapshot never written is predicted cold.
 - Every request records whether the prediction matched `usage` (predicted alive but nothing read; predicted dead
   but read); `status` shows the counts. This is the only "is the cache dead" detection in this version.
+- A response without `usage` (the SDK allows it) is counted as a completed request and nothing else: it changes
+  neither the last write or read nor the tokens nor the mismatch counts. `status` then shows the last request's usage
+  as unknown and marks the cumulative tokens and cost as a known subtotal with the number of such requests.
 - A cold write is serialized with a file lock in the snapshot directory, so parallel questions wait for one write
   and then read it instead of each paying for a write.
 
@@ -497,11 +500,16 @@ wrong and is left out of time; its tokens and cost count only what it is known t
 request whose answer was unusable (a malformed or empty structured answer on every OpenAI system, and on the grep
 agent a reply without valid structured output or an error envelope that carries `usage`, also when `claude -p` exits
 non-zero) and the embeddings a naive-baseline row billed before it failed (the index it built is reused by the next
-question, so its cost stays in the comparison). When a row's billing is unknown (a connection error, a server error,
-a failed `claude -p` run without an envelope, or any response that carries no usage, which is recorded as unknown and
-never as zero), the cost is marked `known subtotal` (and the tokens are a known subtotal too); a provider refusal (4xx) counts as unbilled. A system with no known cost
-shows `tokens only`, so a broken system never looks fast or cheap. The grep agent's cost
-is the one `claude -p` reports. The benchmark has no spend guard of its own.
+question, so its cost stays in the comparison). An answer that is valid JSON but breaks the answer schema (for example
+`citations` that is not a list) is such an unusable answer, and an overlay row that failed this way keeps its usage
+too. Token counts and dollar amounts are read and summed separately (`tokens_complete` and `cost_complete` on each
+row): a `claude -p` envelope with a price but no usage keeps its price, and one with usage but no price keeps its
+tokens. When some row's dollar amount is unknown (a connection error, a server error, a failed `claude -p` run
+without an envelope, a response without usage, a reply or model without a price) the cost column shows the sum of
+the known amounts marked `known subtotal`; when some row's usage is unknown the `token counts` column says `known
+subtotal` (otherwise `complete`). Missing usage is never recorded as zero; a provider refusal (4xx) counts as
+unbilled. A system with no known dollar amount shows `tokens only`, so a broken system never looks fast or cheap.
+The grep agent's cost is the one `claude -p` reports. The benchmark has no spend guard of its own.
 
 Every mismatch goes to a judge (`claude -p` on Opus 5.5): a row with no overlap, or whose `answered` disagrees with
 the golden set (failed rows are never judged). The judge reads the cited lines and decides whether the answer

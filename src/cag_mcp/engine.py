@@ -193,9 +193,8 @@ class Engine:
 
         def call(predicted: bool) -> Any:
             response = provider.create(client, request, s.api_key)
-            snap.record(
-                provider.usage_of(response), predicted, s.cache_ttl, provider.request_bytes(request), self.clock()
-            )
+            usage = provider.usage_of(response) if provider.usage_known(response) else None
+            snap.record(usage, predicted, s.cache_ttl, provider.request_bytes(request), self.clock())
             return response
 
         if snap.ledger().alive(self.clock(), s.cache_read_extends_ttl):
@@ -331,10 +330,14 @@ class Engine:
         last = max(ledgers.items(), key=lambda kv: kv[1].last_request_at or 0, default=None)
         if last and last[1].last_request_at:
             lr = last[1].last_request
-            out.append(f"last request (snapshot {last[0]}): cached {lr['cached']:,}, written {lr['written']:,}")
+            out.append(
+                f"last request (snapshot {last[0]}): "
+                + (f"cached {lr['cached']:,}, written {lr['written']:,}" if lr else "usage unknown (none reported)")
+            )
 
         totals = {k: sum(lg.tokens.get(k, 0) for lg in ledgers.values()) for k in store.TOKEN_KINDS}
         requests = sum(lg.requests for lg in ledgers.values())
+        unknown = sum(lg.requests_without_usage for lg in ledgers.values())
         costs = [
             provider.cost_usd(_usage_sum(part), provider.prices_for(snap.model, s.prices), lg.ttl, long)
             for snap, lg in inventory
@@ -347,7 +350,7 @@ class Engine:
         out.append(
             f"cumulative over {len(inventory)} local snapshots, {requests} requests: uncached {totals['uncached']:,}, "
             f"cached {totals['cached']:,}, written {totals['written']:,}, output {totals['output']:,}; "
-            f"estimated cost {cost}"
+            f"estimated cost {cost}" + (f" (a known subtotal: {unknown} requests reported no usage)" if unknown else "")
         )
         out.append(
             "cache prediction mismatches: predicted alive but nothing read "

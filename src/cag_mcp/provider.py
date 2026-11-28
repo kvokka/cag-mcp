@@ -205,11 +205,11 @@ def parse_answer(response: Any) -> dict[str, Any]:
         data = json.loads(response.output_text)
     except (TypeError, ValueError):
         raise ProviderError("the model returned no valid JSON answer") from None
-    citations = data.get("citations", []) if isinstance(data, dict) else None
+    citations = data.get("citations") if isinstance(data, dict) else None
     if not (
         isinstance(data, dict)
         and isinstance(data.get("answer"), str)
-        and isinstance(data.get("answered", True), bool)
+        and isinstance(data.get("answered"), bool)
         and isinstance(citations, list)
         and all(
             isinstance(c, dict) and isinstance(c.get("path"), str) and isinstance(c.get("quote"), str)
@@ -219,7 +219,7 @@ def parse_answer(response: Any) -> dict[str, Any]:
         raise ProviderError("the model returned an answer that does not match the schema")
     return {
         "answer": data["answer"],
-        "answered": data.get("answered", True),
+        "answered": data["answered"],
         "citations": [{"path": c["path"], "quote": c["quote"]} for c in citations],
     }
 

@@ -703,11 +703,19 @@ def test_results_go_outside_the_corpus_and_hold_only_one_runs_artifacts(tmp_path
     assert not png.is_file() or png.read_bytes() != b"a chart of the earlier run"
 
 
+INSTALL_CITE = {"path": "docs/install.md", "quote": "Widget requires Python 3.12 or newer."}
+
+
 @pytest.mark.parametrize("system", ["cag:gpt-6-luna", "full-nocache:gpt-6-luna"])
 @pytest.mark.parametrize(
     ("body", "why"),
-    [({}, "no valid JSON"), ({"answer": "x", "answered": True, "citations": 42}, "does not match the schema")],
-    ids=["empty", "wrong-shape"],
+    [
+        ({}, "no valid JSON"),
+        ({"answer": "x", "answered": True, "citations": 42}, "does not match the schema"),
+        ({"answer": "3.12", "citations": [INSTALL_CITE]}, "does not match the schema"),  # no `answered`
+        ({"answer": "3.12", "answered": True}, "does not match the schema"),  # no `citations`
+    ],
+    ids=["empty", "wrong-shape", "no-answered", "no-citations"],
 )
 def test_a_billed_malformed_answer_keeps_its_usage_and_stays_out_of_latency(tmp_path: Path, system, body, why):
     sys_ = _systems(tmp_path)
@@ -722,9 +730,11 @@ def test_a_billed_malformed_answer_keeps_its_usage_and_stays_out_of_latency(tmp_
     def no_judge(args, cwd, prompt):
         raise bench.ClaudeError("no judge in this test")
 
-    q = {"id": "q", "type": "direct", "question": "Which Python version does Widget require?", "expected": []}
+    q = {"id": "q", "type": "direct", "question": "Which Python version does Widget require?"}
+    q["expected"] = [{"path": INSTALL_CITE["path"], "anchor": INSTALL_CITE["quote"]}]
     first, second = bench.run_questions(sys_, [system], [q, q | {"id": "q2"}], tmp_path, no_judge)
     assert why in first["error"] and "error" not in second and len(sent) == 2
+    assert not any(first[g][m] for g in ("original", "adjudicated") for m in ("file_hit", "line_overlap"))
     assert first["tokens_complete"] and first["cost_complete"] and first["cost_usd"] > 0
     assert sum(first["tokens"][k] for k in ("uncached", "cached", "written")) > 0
     (t,) = bench.summary([first, second], [system])
@@ -886,3 +896,38 @@ def test_an_anchor_outside_the_replacement_is_refused_before_any_request(tmp_pat
     with pytest.raises(SystemExit, match="is not part of its `new` text"):
         bench.run_overlay(tmp_path / "w2", corpus, ["**/*.md"], [edit], tmp_path, client, "")
     assert client.calls == []
+
+
+@pytest.mark.parametrize(
+    ("usage", "tokens", "complete"),
+    [
+        ("omitted", None, False),
+        ({}, None, False),
+        ({"input_tokens": 400}, {"uncached": 400}, False),  # partial: no output count
+        (
+            {"input_tokens": 0, "output_tokens": 0},  # explicit zeros are measured zeros
+            {"uncached": 0, "cached": 0, "written": 0, "output": 0},
+            True,
+        ),
+    ],
+    ids=["omitted", "empty", "partial", "explicit-zero"],
+)
+def test_a_priced_claude_reply_records_only_the_token_counts_it_reported(
+    tmp_path: Path, monkeypatch, usage, tokens, complete
+):
+    sys_ = _systems(tmp_path)
+    answer = {"answer": "3.12", "answered": True, "citations": []}
+    reply = ENVELOPE | {"structured_output": answer, "total_cost_usd": 0.002, "usage": usage}
+    if usage == "omitted":
+        reply.pop("usage")
+    monkeypatch.setattr(bench.subprocess, "run", FakeRun((0, json.dumps(reply), "")))
+    q = {"id": "q", "type": "direct", "question": "Which Python version does Widget require?", "expected": []}
+    (row,) = bench.run_questions(sys_, ["grep:haiku"], [q], tmp_path, no_judge)
+    assert "error" not in row and row["cost_usd"] == 0.002 and row["cost_complete"]
+    assert row.get("tokens") == tokens and row["tokens_complete"] is complete
+    (t,) = bench.summary([row], ["grep:haiku"])
+    assert t["tokens_partial"] is not complete and t["cost_usd"] == 0.002 and not t["cost_partial"]
+    monkeypatch.undo()  # the report's own git call
+    report = bench.write_report(tmp_path, tmp_path, [row], [], ["grep:haiku"], True).read_text()
+    assert ("| known subtotal | 0.0020 |" in report) is not complete
+    assert ("| complete | 0.0020 |" in report) is complete

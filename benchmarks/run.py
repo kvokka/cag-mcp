@@ -363,14 +363,21 @@ def claude_billing(envelope: dict[str, Any]) -> dict[str, Any]:
     """What a `claude -p` reply billed, for its row: its token usage and its dollar amount, each read on its own."""
     usage, cost = envelope.get("usage"), envelope.get("total_cost_usd")
     known = isinstance(cost, int | float) and not isinstance(cost, bool)
-    out: dict[str, Any] = {"tokens_complete": isinstance(usage, dict), "cost_complete": known}
-    if isinstance(usage, dict):
-        out["tokens"] = {
-            "uncached": usage.get("input_tokens", 0),
-            "cached": usage.get("cache_read_input_tokens", 0),
-            "written": usage.get("cache_creation_input_tokens", 0),
-            "output": usage.get("output_tokens", 0),
-        }
+    names = {
+        "uncached": "input_tokens",
+        "cached": "cache_read_input_tokens",
+        "written": "cache_creation_input_tokens",
+        "output": "output_tokens",
+    }
+    usage = usage if isinstance(usage, dict) else {}
+    tokens = {k: usage[n] for k, n in names.items() if type(usage.get(n)) is int}  # observed counts only
+    # complete only when the basic input and output counts were reported; absent cache counts are then zero
+    complete = "uncached" in tokens and "output" in tokens
+    out: dict[str, Any] = {"tokens_complete": complete, "cost_complete": known}
+    if complete:
+        tokens = {k: tokens.get(k, 0) for k in names}
+    if tokens:
+        out["tokens"] = tokens
     return out | ({"cost_usd": float(cost)} if known else {})
 
 

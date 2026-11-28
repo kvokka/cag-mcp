@@ -511,10 +511,13 @@ request whose answer was unusable (a malformed or empty structured answer on eve
 agent a reply without valid structured output or an error envelope that carries `usage`, also when `claude -p` exits
 non-zero) and the embeddings a naive-baseline row billed before it failed (the index it built is reused by the next
 question, so its cost stays in the comparison). An answer that is valid JSON but breaks the answer schema (for example
-`citations` that is not a list) is such an unusable answer, and an overlay row that failed this way keeps its usage
+`citations` that is not a list, or a missing `answered` or `citations` field, which is never filled in with a
+default) is such an unusable answer, and an overlay row that failed this way keeps its usage
 too. Token counts and dollar amounts are read and summed separately (`tokens_complete` and `cost_complete` on each
 row): a `claude -p` envelope with a price but no usage keeps its price, and one with usage but no price keeps its
-tokens. When some row's dollar amount is unknown (a connection error, a server error, a failed `claude -p` run
+tokens. Only the token counts a reply reports are recorded: its usage counts as complete only when it gives both
+`input_tokens` and `output_tokens` (absent cache counts are then zero); an empty or partial `usage` keeps the counts
+it has and marks the row's tokens incomplete. When some row's dollar amount is unknown (a connection error, a server error, a failed `claude -p` run
 without an envelope, a response without usage, a reply or model without a price) the cost column shows the sum of
 the known amounts marked `known subtotal`; when some row's usage is unknown the `token counts` column says `known
 subtotal` (otherwise `complete`). Missing usage is never recorded as zero; a provider refusal (4xx) counts as

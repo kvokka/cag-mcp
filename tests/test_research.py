@@ -331,7 +331,10 @@ def rec(
 def trial(probe: str, end: float, early: dict | None, term: dict | None, ctl: dict | None, ctl_age=None, **kw):
     """Reads of one extension end point: the trial's early and terminal reads and its control's terminal read; each
     dict holds the usage of a read (None: no record)."""
-    out = []
+    out = [  # each arm's original write of the prefix its terminal read reads
+        rec(p, "write", 0, written=55_000, planned=0, prefix_key=(d or {}).get("prefix_key", p))
+        for p, d in ((f"{probe}-{end:g}h", term), (f"{probe}-ctl-{end:g}h", ctl))
+    ]
     if early is not None:
         out.append(rec(f"{probe}-{end:g}h", "read", 11, planned=11, **early, **kw.get("early_kw", {})))
     if term is not None:
@@ -365,6 +368,32 @@ def test_extension_needs_a_control_that_missed_at_a_comparable_age():
     assert "keep `cache_read_extends_ttl = false`" in s2(trial("S2", 13, FULL, MISS, MISS))
     text = s2(trial("S2", 23, FULL, MISS, MISS))
     assert "consistent with and without extension" in text and "inconclusive" in text
+
+
+def test_a_control_miss_counts_only_at_or_before_the_trials_hit_and_after_recorded_writes():
+    # One natural lifetime of 13.1 h explains a trial hit at 13.0 h and a control miss at 13.2 h.
+    text = s2(trial("S2", 13, FULL, FULL, MISS, ctl_age=13.2))
+    assert "counts only at the trial's age" in text and "A read extends" not in text
+    # A control that missed at 12.9 h, before the trial's hit at 13 h, supports it.
+    assert "A read extends the entry" in s2(trial("S2", 13, FULL, FULL, MISS, ctl_age=12.9))
+    # Without a recorded billed write in either arm, or after a replayed request, no causal verdict.
+    rows = trial("S2", 13, FULL, FULL, MISS)
+    for drop in ("S2-13h", "S2-ctl-13h"):
+        text = s2([r for r in rows if not (r["probe"] == drop and r["action"] == "write")])
+        assert "no billed write of the tested prefix" in text and "A read extends" not in text
+    for i in range(len(rows)):
+        text = s2([r | {"retry": True} if j == i else r for j, r in enumerate(rows)])
+        assert "sent again after an interrupted attempt" in text and "A read extends" not in text
+
+
+def test_the_canary_agrees_only_with_a_hit_on_the_whole_long_entry():
+    short = rec("S3A-6h", "read", 6, cached=5_000, tokens=5_000)
+    long = rec("S3A-6h", "read", 6, cached=5_000, written=50_000, prefix_key="S3A-6h+S3A-6h+")
+    lines = research.implications("S3", [short, long])
+    assert "short [read, cached 5,000 of 5,000], long [read, write, cached 5,000 of 55,000]: disagree." in lines[0]
+    assert any("the canary disagreed" in line for line in lines)
+    long |= {"usage": long["usage"] | {"cached": 54_000, "written": 0}}
+    assert research.implications("S3", [short, long])[0].endswith(": agree.")
 
 
 def test_a_long_read_that_hit_only_its_short_start_is_no_long_prefix_hit():
@@ -420,6 +449,53 @@ def test_an_independent_comparison_shows_a_read_that_extends_the_entry(tmp_path:
     assert r.run({"S2"}) == 0
     text = section((tmp_path / "plain" / "REPORT.md").read_text(), "S2")
     assert "did not keep the entry past the minimum TTL" in text and "A read extends" not in text
+
+
+def test_a_13_1h_lifetime_with_a_control_read_later_than_the_trial_is_no_extension(tmp_path: Path, monkeypatch):
+    r = natural_lifetime_runner(tmp_path / "run", monkeypatch, 13.1, read_extends=False)
+    request = research.Runner.request
+
+    def late_control(self, run_id, step):  # the control's terminal read goes out 0.2 h late
+        if step["probe"] == "S2-ctl-13h" and step["action"] == "read":
+            r.clock.now += 0.2 * research.H
+        return request(self, run_id, step)
+
+    monkeypatch.setattr(research.Runner, "request", late_control)
+    assert r.run({"S2"}) == 0
+    text = section((tmp_path / "run" / "REPORT.md").read_text(), "S2")
+    assert "terminal read at 13 h was [read]" in text and "control without the read at 11 h was [no read" in text
+    assert "at 13.2 h" in text and "A read extends" not in text and "extends_ttl = true" not in text
+
+
+class Crash(Exception):
+    pass
+
+
+def test_a_replayed_terminal_read_that_hits_the_lost_attempts_write_is_no_extension(tmp_path: Path, monkeypatch):
+    run_dir = tmp_path / "run"
+    r = natural_lifetime_runner(run_dir, monkeypatch, 12, read_extends=False)
+    call = research.Runner.call
+
+    def crash_after_terminal(self, req, estimate):  # the 13 h read misses and writes, then the process dies
+        out = call(self, req, estimate)
+        if req["prompt_cache_key"].endswith("-S2-13h") and self.clock() - START >= 13 * research.H:
+            raise Crash
+        return out
+
+    monkeypatch.setattr(research.Runner, "call", crash_after_terminal)
+    with pytest.raises(Crash):
+        r.run({"S2"})
+    monkeypatch.setattr(research.Runner, "call", call)
+    resumed = research.Runner(run_dir, r.client, "gpt-6-luna", 10.0, r.clock, r.clock.sleep, dry_run=True)
+    assert resumed.run({"S2"}) == 0
+    lost = [e for e in research.load_journal(run_dir) if e.get("pending") and e["step"] == "S2-13h@13h:read:2"]
+    assert len(lost) == 2  # the lost attempt and its replay; the lost one is still charged at its estimate
+    assert resumed.spent == pytest.approx(sum(x["cost_usd"] for x in records(run_dir)) + lost[0]["estimate_usd"])
+    text = section((run_dir / "REPORT.md").read_text(), "S2")
+    replay = [x for x in records(run_dir) if x["probe"] == "S2-13h" and x.get("retry")]
+    assert replay and replay[0]["usage"]["cached"] and replay[0]["hours_after_write"] == 13  # hit the lost write
+    assert "S2-13h" in text  # the row is kept in the table
+    assert "sent again after an interrupted attempt" in text and "A read extends" not in text
 
 
 def test_s6_without_cache_activity_reports_no_write():

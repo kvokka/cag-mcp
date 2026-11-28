@@ -532,23 +532,35 @@ def _full_hit(r: dict[str, Any]) -> bool:
     return r["usage"]["cached"] * 2 > r["usage"]["input"]
 
 
+def _wrote(rows: list[dict[str, Any]], read: dict[str, Any]) -> bool:
+    """A successful write step of the probe billed a write of the prefix that `read` reads."""
+    return any(r["action"] == "write" and r["prefix_key"] == read["prefix_key"] and r["usage"]["written"] for r in rows)
+
+
 def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tuple[str, str]:
     """One end point of an extension trial: (`extends`, `same`, `gone` or `unknown`, what was observed).
 
-    `trial` holds the reads of the probe with the early read, `control` those of the probe without it; both have the
-    same writes on their own salt, so nothing but the early read happens to either entry before its terminal read.
+    `trial` holds every record of the probe with the early read, `control` those of the probe without it; both have
+    the same writes on their own salt, so nothing but the early read happens to either entry before its terminal read.
+    That holds only when each arm's original write of the tested prefix was recorded as billed and no request of
+    either arm was sent again after an interrupted attempt (a lost request may have read or rewritten an entry).
     """
     ttl = _ttl_hours("12h")
-    early = [r for r in trial if _planned_h(r) == EARLY_READ_H]
-    term = [r for r in trial if _planned_h(r) == end]
-    ctl = [r for r in control if _planned_h(r) == end]
     at = f"end point {end:g} h"
+    if any(r.get("retry") for r in trial + control):
+        return "unknown", f"{at}: a request of the trial or its control was sent again after an interrupted attempt."
+    trial, control = [r for r in trial if "error" not in r], [r for r in control if "error" not in r]
+    early = [r for r in trial if r["action"] == "read" and _planned_h(r) == EARLY_READ_H]
+    term = [r for r in trial if r["action"] == "read" and _planned_h(r) == end]
+    ctl = [r for r in control if r["action"] == "read" and _planned_h(r) == end]
     if not early or not early[0]["usage"]["cached"]:
         return "unknown", f"{at}: the {what} did not hit (or failed): cannot tell."
     e = early[0]
     if not term:
         return "unknown", f"{at}: the terminal read failed or did not run."
     t = term[0]
+    if not _wrote(trial, t):
+        return "unknown", f"{at}: no billed write of the tested prefix was recorded for the trial."
     if e["usage"]["written"] and e["prefix_key"] == t["prefix_key"]:
         return "unknown", f"{at}: the {what} wrote the entry again; the terminal read does not see the original write."
     seen = f"after the {what} [{_hit(e)}] the terminal read at {t['hours_after_write']:g} h was [{_hit(t)}]"
@@ -561,11 +573,18 @@ def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tup
     if not ctl:
         return "unknown", f"{at}: {seen}; its control read failed or did not run."
     c = ctl[0]
+    if not _wrote(control, c):
+        return "unknown", f"{at}: {seen}; no billed write of the tested prefix was recorded for the control."
     seen += f"; the control without the {what} was [{_hit(c)}] at {c['hours_after_write']:g} h"
-    if abs(c["hours_after_write"] - t["hours_after_write"]) > COMPARABLE_H:
-        return "unknown", f"{at}: {seen}: more than {COMPARABLE_H:g} h apart, not comparable."
+    gap = t["hours_after_write"] - c["hours_after_write"]  # how much older the trial's hit was than the control
     if _full_hit(c):
+        if abs(gap) > COMPARABLE_H:
+            return "unknown", f"{at}: {seen}: more than {COMPARABLE_H:g} h apart, not comparable."
         return "same", f"{at}: {seen}: the control lived as long."
+    if not 0 <= gap <= COMPARABLE_H:  # a control that missed later than the trial hit fits one natural lifetime
+        return "unknown", (
+            f"{at}: {seen}: a control miss counts only at the trial's age or up to {COMPARABLE_H:g} h before it."
+        )
     return "extends", f"{at}: {seen}: only the entry that was read lived."
 
 
@@ -598,8 +617,8 @@ def _extension(what: str, trials: dict[int, tuple[list[dict], list[dict]]]) -> l
 def _trial_reads(records: list[dict[str, Any]], trial: str, control: str) -> dict[int, tuple[list, list]]:
     return {
         end: (
-            _rows(records, probe=f"{trial}-{end}h", action="read"),
-            _rows(records, probe=f"{control}-{end}h", action="read"),
+            [r for r in records if r["probe"] == f"{trial}-{end}h"],
+            [r for r in records if r["probe"] == f"{control}-{end}h"],
         )
         for end in EXTENSION_ENDS
     }
@@ -614,11 +633,13 @@ def _arms(records: list[dict[str, Any]], sid: str) -> list[str]:
         short = [r for r in reads if "+" not in r["prefix_key"]]
         long = [r for r in reads if "+" in r["prefix_key"]]
         if short and long:
-            same = bool(short[0]["usage"]["cached"]) == bool(long[0]["usage"]["cached"])
+            s, lg = short[0], long[0]
+            same = _full_hit(s) == _full_hit(lg)  # the long entry lives only if its whole prefix was read
             agree.append(same)
             out.append(
-                f"A, T = {long[0]['hours_after_write']:g} h: short [{_hit(short[0])}], long [{_hit(long[0])}]: "
-                f"{'agree' if same else 'disagree'}."
+                f"A, T = {lg['hours_after_write']:g} h: short [{_hit(s)}, cached {s['usage']['cached']:,} of "
+                f"{s['usage']['input']:,}], long [{_hit(lg)}, cached {lg['usage']['cached']:,} of "
+                f"{lg['usage']['input']:,}]: {'agree' if same else 'disagree'}."
             )
     if agree:
         out.append(

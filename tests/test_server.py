@@ -92,7 +92,7 @@ def test_unverified_citation_is_returned_marked(project, env, clock):
         "Citations:",
         "- docs/install.md:3-3",
         '- docs/install.md (unverified: quote not found in the file) quote: "Run the wizard"',
-        '- ../../etc/passwd (unverified: file not in the corpus) quote: "root"',
+        '- ../../etc/passwd (unverified: file not readable in the corpus) quote: "root"',
     ]
 
 

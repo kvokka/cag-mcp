@@ -84,14 +84,22 @@ def select(root: Path, include: tuple[str, ...], exclude: tuple[str, ...], respe
     for rel in sorted(set(candidates)):
         if not matches(rel, include) or matches(rel, exclude):
             continue
-        path = root / rel
-        if not path.is_file() or path.is_symlink():
-            continue  # tracked but deleted in this checkout, or a link that could point outside the project
         try:
-            files[rel] = path.read_bytes().decode("utf-8")
+            files[rel] = read_file(root, rel)
         except UnicodeDecodeError:
             skipped.append(rel)
+        except OSError:
+            continue  # tracked but deleted in this checkout, or a link that could point outside the project
     return Selection(files=files, skipped=skipped)
+
+
+def read_file(root: Path, rel: str) -> str:
+    """The text of a regular file of the project. OSError for a missing file or one reached through a symlink
+    (the file or any parent directory), which could point outside the project; UnicodeDecodeError if not UTF-8."""
+    path = root / rel
+    if path.resolve() != root.resolve() / rel or not path.is_file():
+        raise FileNotFoundError(f"{rel}: not a regular file inside the project")
+    return path.read_bytes().decode("utf-8")
 
 
 def attr(path: str) -> str:

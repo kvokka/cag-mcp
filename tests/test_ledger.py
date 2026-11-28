@@ -113,7 +113,8 @@ def test_requests_above_272k_input_tokens_are_billed_at_the_long_prompt_rate():
     assert cost_usd(Usage(input=400_000), luna, long=False) == pytest.approx(0.04)
 
 
-def test_cold_write_is_serialized_with_a_file_lock(project, env, clock):
+@pytest.mark.parametrize("attempt", range(5))
+def test_cold_write_is_serialized_with_a_file_lock(project, env, clock, attempt):
     fake = FakeClient(clock=clock, delay=0.2)
     engines = [Engine(project, env=env, client_factory=lambda s: fake, clock=clock) for _ in range(5)]
     replies = []

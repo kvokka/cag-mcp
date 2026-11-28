@@ -34,3 +34,10 @@ def test_whole_file_threshold():
 def test_no_changes_gives_an_empty_overlay():
     ov = compute(OLD, dict(OLD), 50)
     assert ov.empty and ov.size == 0
+
+
+def test_an_unterminated_last_line_keeps_diff_line_boundaries():
+    old = "".join(f"line {i}\n" for i in range(40)) + "last old"
+    ov = compute({"a.md": old}, {"a.md": old.replace("last old", "last new")}, whole_file_percent=50)
+    assert ov.diffs == ["a.md"]
+    assert "-last old\n\\ No newline at end of file\n+last new\n\\ No newline at end of file\n</diff>" in ov.text

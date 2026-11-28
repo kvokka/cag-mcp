@@ -43,7 +43,9 @@ def compute(old: dict[str, str], current: dict[str, str], whole_file_percent: in
             parts.append(f'<file path="{attr(path)}" status="new">\n{current[path]}\n</file>\n')
         elif old[path] != current[path]:
             diff = "".join(
-                difflib.unified_diff(
+                # an unterminated last line gets the marker of GNU diff instead of running into the next line
+                line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
+                for line in difflib.unified_diff(
                     old[path].splitlines(keepends=True),
                     current[path].splitlines(keepends=True),
                     fromfile=f"a/{path}",

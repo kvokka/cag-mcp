@@ -11,7 +11,7 @@ from typing import Any
 
 from cag_mcp import citations, provider, store
 from cag_mcp.config import PROJECT_FILE, Config, ConfigError, Settings, load_config
-from cag_mcp.corpus import Selection, select
+from cag_mcp.corpus import Selection, read_file, select
 from cag_mcp.overlay import Overlay, compute
 from cag_mcp.provider import ProviderError
 
@@ -104,6 +104,15 @@ class Engine:
         if not sel.files:
             raise CorpusError(f"corpus `{s.name}` selects no files; check include/exclude in {PROJECT_FILE}")
         return sel
+
+    def _read_cited(self, path: str, sel: Selection) -> str | None:
+        """A cited file read again from disk now, after the provider replied; only files of the selection."""
+        if path not in sel.files:
+            return None
+        try:
+            return read_file(self.project_root, path)
+        except (OSError, UnicodeDecodeError):
+            return None
 
     def _cdir(self, s: Settings) -> Path:
         return store.corpus_dir(s.state_dir, self.project_root, s.name)
@@ -201,7 +210,7 @@ class Engine:
         answer = provider.parse_answer(response)
         usage = provider.usage_of(response)
         return answer | {
-            "citations": citations.resolve(answer["citations"], sel.files),
+            "citations": citations.resolve(answer["citations"], lambda path: self._read_cited(path, sel)),
             "usage": usage,
             "cost_usd": provider.cost_usd(usage, provider.prices_for(s.model, s.prices), s.cache_ttl),
             "snapshot": snap.id,

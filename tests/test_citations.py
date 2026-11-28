@@ -1,4 +1,8 @@
 from cag_mcp.citations import format_citation, locate, resolve
+from cag_mcp.engine import Engine
+from cag_mcp.fake import FakeClient
+
+from .conftest import DOCS, write
 
 TEXT = "# Title\n\nThe installer   needs\nPython 3.12 or later.\n\n  Indented   line here.\n"
 
@@ -25,11 +29,39 @@ def test_resolve_marks_unverified_without_lines_and_never_drops():
             {"path": "./docs/a.md", "quote": "invented words"},
             {"path": "docs/missing.md", "quote": "x"},
         ],
-        files,
+        files.get,
     )
     assert len(out) == 3
     assert out[0] == {"path": "docs/a.md", "quote": "Python 3.12 or later.", "verified": True, "start": 4, "end": 4}
     assert out[1]["verified"] is False and "start" not in out[1] and "not found" in out[1]["reason"]
-    assert out[2]["verified"] is False and "not in the corpus" in out[2]["reason"]
+    assert out[2]["verified"] is False and "not readable" in out[2]["reason"]
     assert format_citation(out[0]) == "docs/a.md:4-4"
     assert format_citation(out[1]).startswith("docs/a.md (unverified: quote not found")
+
+
+def test_citations_are_verified_against_the_file_on_disk_after_the_reply(project, env, clock):
+    def answer(request):  # the file changes while the provider is answering
+        write(project, {"docs/install.md": "# Install\n" + DOCS["docs/install.md"]})
+        return {"answer": "Use make.", "answered": True, "citations": [{"path": "docs/install.md", "quote": "Run"}]}
+
+    engine = Engine(project, env=env, client_factory=lambda s: FakeClient(clock=clock, answer=answer), clock=clock)
+    [c] = engine.answer("How do I install?")["citations"]
+    assert (c["verified"], c["start"], c["end"]) == (True, 4, 4)
+
+
+def test_a_cited_file_removed_or_behind_a_symlink_is_unverified(project, env, clock, tmp_path):
+    outside = tmp_path / "outside"
+    write(outside, {"secret.md": "The secret is 42.\n"})
+
+    def answer(request):
+        (project / "docs/release.md").unlink()
+        (project / "docs").rename(project / "docs-real")
+        (project / "docs").symlink_to(outside)  # a parent directory now points outside the project
+        write(outside, {"install.md": DOCS["docs/install.md"]})
+        cites = [{"path": "docs/install.md", "quote": "Run"}, {"path": "docs/release.md", "quote": "hotfix"}]
+        return {"answer": "x", "answered": True, "citations": cites}
+
+    engine = Engine(project, env=env, client_factory=lambda s: FakeClient(clock=clock, answer=answer), clock=clock)
+    cites = engine.answer("How do I install?")["citations"]
+    assert [c["verified"] for c in cites] == [False, False]
+    assert all(c["reason"] == "file not readable in the corpus" for c in cites)

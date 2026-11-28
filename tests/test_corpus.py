@@ -44,6 +44,19 @@ def test_exclude_wins_over_include(tmp_path: Path):
     assert list(sel.files) == ["docs/a.md"]
 
 
+def test_files_behind_a_symlinked_parent_are_not_selected(tmp_path: Path):
+    outside = tmp_path / "outside"
+    write(outside, {"secret.md": "s\n"})
+    repo = init_repo(tmp_path / "r", {"a.md": "a\n", "docs/b.md": "b\n"})
+    (repo / "docs/b.md").unlink()
+    (repo / "docs").rmdir()
+    (repo / "docs").symlink_to(outside)  # git still tracks docs/b.md; the directory now leads outside
+    write(outside, {"b.md": "outside\n"})
+    (repo / "link.md").symlink_to(outside / "secret.md")
+    for gitignore in (True, False):
+        assert select(repo, ("**/*.md",), (), gitignore).files == {"a.md": "a\n"}
+
+
 def test_non_utf8_files_are_skipped_and_listed(tmp_path: Path):
     write(tmp_path, {"a.md": "a\n", "bad.md": b"\xff\xfe\x00bad"})
     sel = select(tmp_path, ("*.md",), (), True)

@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import pytest
+
 from cag_mcp import store
 from cag_mcp.engine import Engine
 
@@ -145,3 +147,34 @@ def test_rebuild_is_used_by_the_next_question_then_ages_like_any_snapshot(engine
     assert choice.snapshot.id != old and choice.overlay.empty and "rebuild" in choice.reason  # ... until rebuild
     engine.ask("q")
     assert len(fake.calls[-1]["input"]) == 2 and choice.snapshot.ledger().pinned is False
+
+
+def test_cleanup_and_inventory_tolerate_paths_that_vanish_after_listing(engine, project, monkeypatch):
+    """A peer renames its `.build-*` directory, or cleanup removes a snapshot, between listing and reading."""
+    engine.ask("q")
+    cdir = corpus_dir(engine)
+    real_iterdir = Path.iterdir
+
+    def iterdir(self):
+        entries = list(real_iterdir(self))
+        return iter(entries + [self / ".build-vanished", self / "vanished0snapshot"] if self == cdir else entries)
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    store.cleanup(cdir, 0.0)
+    assert [s.id for s in store.snapshots(cdir)] == [choose(engine).snapshot.id]
+    assert "snapshot in use" in engine.status()
+
+
+def test_status_right_after_rebuild_says_the_cache_is_not_written_yet(engine):
+    engine.rebuild()
+    text = engine.status()
+    assert "provider cache not written yet" in text and "never" not in text
+
+
+def test_an_expired_snapshot_with_the_same_files_is_reused_without_rendering(engine, clock, fake, monkeypatch):
+    engine.ask("q")
+    first = choose(engine).snapshot.id
+    clock.advance(13 * H)
+    monkeypatch.setattr(store, "render_prefix", lambda files: pytest.fail("rendered again"))
+    engine.ask("q")
+    assert choose(engine).snapshot.id == first and fake.calls[-1]["input"][0] == fake.calls[0]["input"][0]

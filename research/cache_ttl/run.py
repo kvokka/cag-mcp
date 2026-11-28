@@ -596,11 +596,6 @@ def _before(r: dict[str, Any], rows: list[dict[str, Any]]) -> list[dict[str, Any
     return [x for x in rows[:i] if x["probe"] == r["probe"] and "error" not in x]
 
 
-def _plain(u: dict[str, Any]) -> int:
-    """A request's ordinary input: what it neither read from nor wrote to the cache."""
-    return u["input"] - u["cached"] - u["written"]
-
-
 def _reached(r: dict[str, Any]) -> bool:
     """Whether the successful request `r` read or wrote everything up to its last breakpoint: its cached plus written
     tokens reach the provider's count of its prefix alone (`breakpoint_tokens`, from `provider.prefix_tokens`), which
@@ -622,8 +617,9 @@ def _coverage(r: dict[str, Any], rows: list[dict[str, Any]]) -> tuple[int | None
     later request that covers fewer tokens does not shrink) and that count (an upper bound), and is undecided.
     """
     same = [x for x in _before(r, rows) if x["prefix_key"] == r["prefix_key"]] + [r]
-    if proof := [x for x in same if _reached(x)]:
-        return proof[0]["breakpoint_tokens"], "counted up to its breakpoint"
+    if proof := [x for x in same if _reached(x)]:  # the largest count, should blocks split the prefix differently
+        counts = [x["breakpoint_tokens"] for x in proof + [r] if x.get("breakpoint_tokens") is not None]
+        return max(counts), "counted up to its breakpoint"
     reach = max((x["usage"]["cached"] + x["usage"]["written"] for x in same if "usage" in x), default=0)
     count = r.get("breakpoint_tokens")
     bound = f"at most {count:,} by the provider's count of the prefix alone" if count is not None else "never counted"
@@ -1355,7 +1351,10 @@ def smoke(runner: Runner, run_id: str) -> dict[str, Any]:
 
     def step(name: str, probe: str, action: str) -> dict[str, Any]:
         req = runner.request(run_id, {"action": action, "ttl": "12h", "probe": probe, "prefix": [[probe, 2_000]]})
-        out["requests"][name] = runner.call(req, runner.guard(req, 1, f"smoke request `{name}`"))
+        result = runner.call(req, runner.guard(req, 1, f"smoke request `{name}`"))
+        out["requests"][name] = result | {
+            "breakpoint_tokens": provider.prefix_tokens(runner.client, req, runner.api_key)
+        }
         return out["requests"][name]
 
     def u(r: dict[str, Any], key: str) -> int:
@@ -1384,6 +1383,8 @@ def smoke(runner: Runner, run_id: str) -> dict[str, Any]:
         "cache_write_tokens reports the write": u(write, "written") > 0,
         "prewarm accepted, writes without output": "error" not in pw and u(pw, "written") > 0 and u(pw, "output") == 0,
         "a read after prewarm hits": u(pw_read, "cached") > 0,
+        # without this, the run's report can certify no whole prefix (see _reached)
+        "the write reaches the provider's count of its prefix alone": _reached(write),
     }
     out["lowest_reasoning_effort_accepted"] = accepted
     out["spent_usd"] = runner.spent

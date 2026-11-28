@@ -316,8 +316,8 @@ Not confirmed, to be checked by `research/cache_ttl/run.py --smoke` and the rese
   nothing, and whether its count of the developer message alone equals the tokens up to that message's last
   breakpoint or adds framing after it. The research and the benchmark's overlay table use that count as the size of
   a cached prefix (a request covered its whole prefix only when its cached plus written tokens reach it); if the
-  provider adds framing, no request reaches it and every whole-prefix conclusion stays undecided. The fake counts
-  exactly the tokens up to the breakpoint.
+  provider adds framing, no request reaches it and every whole-prefix conclusion stays undecided (`--smoke` checks
+  that its write reaches the count). The fake counts exactly the tokens up to the breakpoint.
 
 ## Cache research harness
 

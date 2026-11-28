@@ -3,6 +3,3 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .ruff_cache/
-research/cache_ttl/runs/
-benchmarks/results/*/
-!benchmarks/results/.gitkeep

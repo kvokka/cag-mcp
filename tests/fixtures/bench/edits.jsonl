@@ -1,0 +1,2 @@
+{"id": "e1", "path": "docs/install.md", "old": "Widget requires Python 3.12 or newer.", "new": "Widget requires Python 3.13 or newer.", "question": "Which Python version does Widget require?", "anchor": "Widget requires Python 3.13 or newer."}
+{"id": "e2", "path": "docs/release.md", "old": "Releases are cut every second Tuesday.", "new": "Releases are cut every first Monday.", "question": "On which day are releases cut?", "anchor": "Releases are cut every first Monday."}

@@ -155,10 +155,11 @@ class Engine:
 
     # --- tools -------------------------------------------------------------------------------------------------
 
-    def ask(self, question: str, corpus: str = "default") -> str:
+    def answer(self, question: str, corpus: str = "default") -> dict[str, Any] | None:
+        """The answer, `answered`, resolved citations and the request's usage; None without a project file."""
         cfg = self._config()
         if cfg is None:
-            return self.hint()
+            return None
         if not question.strip():
             raise CorpusError("the question is empty")
         s = self._settings(cfg, corpus)
@@ -176,13 +177,26 @@ class Engine:
         )
         if (est := _tokens(provider.request_bytes(request), snap.ledger().ratio())) > s.max_input_tokens:
             raise CorpusError(f"the request is about {est:,} tokens, over max_input_tokens ({s.max_input_tokens:,})")
-        answer = provider.parse_answer(self._send(s, snap, request))
-        resolved = citations.resolve(answer["citations"], sel.files)
-        lines = [answer["answer"].strip()]
-        if not answer["answered"]:
+        response = self._send(s, snap, request)
+        answer = provider.parse_answer(response)
+        usage = provider.usage_of(response)
+        return answer | {
+            "citations": citations.resolve(answer["citations"], sel.files),
+            "usage": usage,
+            "cost_usd": provider.cost_usd(usage, provider.prices_for(s.model, s.prices), s.cache_ttl),
+            "snapshot": snap.id,
+            "overlay_bytes": choice.overlay.size,
+        }
+
+    def ask(self, question: str, corpus: str = "default") -> str:
+        result = self.answer(question, corpus)
+        if result is None:
+            return self.hint()
+        lines = [result["answer"].strip()]
+        if not result["answered"]:
             lines.insert(0, "The documentation does not answer this question.")
-        if resolved:
-            lines += ["", "Citations:"] + [f"- {citations.format_citation(c)}" for c in resolved]
+        if result["citations"]:
+            lines += ["", "Citations:"] + [f"- {citations.format_citation(c)}" for c in result["citations"]]
         return "\n".join(lines)
 
     def rebuild(self, corpus: str = "default") -> str:

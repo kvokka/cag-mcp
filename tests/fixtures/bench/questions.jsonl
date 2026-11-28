@@ -1,0 +1,5 @@
+{"id": "q1", "type": "direct", "question": "Which Python version does Widget require?", "expected": [{"path": "docs/install.md", "anchor": "Widget requires Python 3.12 or newer."}]}
+{"id": "q2", "type": "paraphrased", "question": "Who has to approve an urgent hotfix release?", "expected": [{"path": "docs/release.md", "anchor": "A hotfix release needs the approval of the release captain."}]}
+{"id": "q3", "type": "multi", "question": "Where are rendered reports written by default?", "expected": [{"path": "docs/config.md", "anchor": "it defaults to `build/`"}, {"path": "docs/faq.md", "anchor": "Into the output directory from the configuration."}]}
+{"id": "q4", "type": "unanswered", "question": "Does Widget support Kubernetes operators?", "expected": []}
+{"id": "q5", "type": "direct", "question": "What is the Homebrew formula called on macOS?", "expected": [{"path": "README.md", "anchor": "Widget is a small tool"}]}

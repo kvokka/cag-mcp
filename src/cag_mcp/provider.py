@@ -90,12 +90,16 @@ def build_request(
     cache_key: str | None = None,
     prewarm: bool = False,
     structured: bool = True,
+    cache: bool = True,
 ) -> dict[str, Any]:
-    """The prefix goes first, unchanged, so it can be cached; each `tail` part is a later user message."""
+    """The prefix goes first, unchanged, so it can be cached; each `tail` part is a later user message.
+
+    `cache=False` disables prompt caching: explicit mode without breakpoints (PromptCacheOptions.mode docs).
+    """
     request: dict[str, Any] = {
         "model": model,
         "input": [{"role": "developer", "content": prefix}] + [{"role": "user", "content": t} for t in tail],
-        "prompt_cache_options": {"ttl": ttl},
+        "prompt_cache_options": {"ttl": ttl} if cache else {"mode": "explicit"},
         "store": False,
     }
     if prewarm:

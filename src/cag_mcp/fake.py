@@ -57,8 +57,10 @@ class FakeClient:
     def _create(self, **request: Any) -> Any:
         texts = [item["content"] for item in request["input"]]
         cacheable, last = "".join(texts[:-1]), texts[-1]
-        ttl = request.get("prompt_cache_options", {}).get("ttl", "30m")
-        prewarm = request.get("prompt_cache_options", {}).get("prewarm", False)
+        options = request.get("prompt_cache_options", {})
+        ttl, prewarm = options.get("ttl", "30m"), options.get("prewarm", False)
+        if options.get("mode") == "explicit":  # no explicit breakpoints are ever sent: caching is off
+            cacheable, last = "", "".join(texts)
         with self._lock:
             now = self.clock()
             hit = max(

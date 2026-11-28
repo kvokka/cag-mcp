@@ -1710,7 +1710,7 @@ def test_a_canary_short_read_that_wrote_first_shows_no_state_of_the_long_entry(s
     for t in (12.5, 18):
         assert pair_line(lines, t).endswith(
             ": agree (both gone) (not counted: the short read, sent first, wrote 5,000 tokens, which may have "
-            "displaced the entry the long read then met, so the pair does not show the state of the long entry "
+            "displaced the entry the long read then met, so the pair does not show the state of both entries "
             "before it)."
         )
     assert all(pair_line(lines, t).endswith(": agree (both live).") for t in (1, 6))

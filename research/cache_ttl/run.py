@@ -1011,7 +1011,7 @@ def _arms(records: list[dict[str, Any]], sid: str) -> list[str]:
         displaced = (
             f"the {'short' if first is s else 'long'} read, sent first, wrote {first['usage']['written']:,} tokens, "
             f"which may have displaced the entry the {'long' if first is s else 'short'} read then met, so the pair "
-            "does not show the state of the long entry before it"
+            "does not show the state of both entries before it"
             if first["usage"]["written"] and not (first is s and l_state == "full")
             else None
         )

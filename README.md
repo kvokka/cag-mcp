@@ -448,7 +448,9 @@ cached, written and output tokens, estimated cost with its price tier) and state
 implies for warm-up, derived from the records. A conclusion needs its controls: that a read extends an entry (S2,
 and the B arms of S3 and S4) is stated only when, at an end point, both arms have a recorded, billed original write
 of the tested prefix that reached its breakpoint, no request of either arm was sent again after an interrupted attempt (a lost request may have
-read or rewritten an entry), the trial's read at 11 h read its whole entry (without writing the entry again), its terminal read
+read or rewritten an entry), the trial's read at 11 h read its whole entry (without writing the entry again) less than one minimum TTL after the
+tested entry's observed write (a read that ran later may have found the entry alive unread at the age its control
+was gone, so the end point names it and cannot tell), its terminal read
 read its whole entry at an age range entirely past the minimum TTL, and its control's terminal read missed at an
 actual age at or up to 0.25 h before the trial's hit across both age ranges (a control that missed later fits one
 natural lifetime between the two ages); and no end point contradicts it. Such a contrast "supports extension" and
@@ -462,7 +464,9 @@ that regular questions keep the cache alive without warm-up.
 A control that lived as long, within 0.25 h, gives "does not show"; a trial whose terminal read missed less than
 one minimum TTL after the read at 11 h (measured between the two reads' call boundaries, since in S3 the short and
 the long entry are written one after the other) gives "did not restart a full TTL" with the time after the read the
-entry was gone by (it may still have outlived its original write), except in S3 and S4 when the short
+entry was gone by (it may still have outlived its original write; in the B arms of S3 and S4 the summary says only that the
+short read did not keep the tested entry alive a full TTL and draws nothing about `cache_read_extends_ttl`, since the
+short read is no read of the whole entry), except in S3 and S4 when the short
 read may have run a full minimum TTL or more after the long entry's observed write: then the long entry may already have been
 gone when the short one was touched, and the end point names the delayed read and stays inconclusive; anything else (a missing write, a replayed
 request, a missing or failed control, ages too far apart, a miss a full TTL after the read) is reported as observed

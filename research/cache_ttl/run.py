@@ -918,6 +918,13 @@ def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tup
                 "the read did not restart a full TTL (the entry may still have outlived its original write)."
             )
         return "unknown", f"{at}: {seen}, a full minimum TTL after the read: consistent with and without extension."
+    if touched >= ttl:
+        # the entry may have lived past the minimum unread, so its later hit is not shown to follow from the read
+        return "unknown", (
+            f"{at}: {seen}; the {what} went out at {e['actual_utc']}, up to {round(touched, 2):g} h after the tested "
+            "entry's observed write, past the documented minimum, so the entry may have outlived its control before "
+            "it was read: cannot tell."
+        )
     if not ctl:
         return "unknown", f"{at}: {seen}; its control read failed or did not run."
     c = ctl[0]
@@ -952,7 +959,7 @@ def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tup
     )
 
 
-def _extension(what: str, trials: dict[int, tuple[list[dict], list[dict]]]) -> list[str]:
+def _extension(what: str, trials: dict[int, tuple[list[dict], list[dict]]], same_entry: bool = True) -> list[str]:
     """Whether the early read (planned at 11 h) kept an entry alive past the minimum TTL, from independent trials.
 
     Extension is supported only when, at some end point, the trial's terminal read hit its whole entry past the minimum
@@ -962,7 +969,9 @@ def _extension(what: str, trials: dict[int, tuple[list[dict], list[dict]]]) -> l
     bound on survival after the read; no end point decides whether a read restarts the full TTL
     (`cache_read_extends_ttl = true`): a hit can come from an entry that lives longer by itself or a refresh shorter
     than the TTL. A trial miss less than the minimum after the read bounds survival at that end point and rules out a
-    full restart.
+    full restart. When the early read is not a read of the whole tested entry (`same_entry` false: the short read of
+    S3 and S4 B), such a miss shows only that this read did not keep the tested entry alive, and says nothing about
+    `cache_read_extends_ttl`, which concerns a read of the whole entry (S2 tests it).
     """
     verdicts = [_verdict(what, end, *trials[end]) for end in EXTENSION_ENDS]
     kinds = {k for k, _ in verdicts}
@@ -973,6 +982,12 @@ def _extension(what: str, trials: dict[int, tuple[list[dict], list[dict]]]) -> l
             "age (the survival interval is in the end point's line). Whether a read restarts the full TTL is not "
             "decided by these end points, so they give no ground to change `cache_read_extends_ttl` from its default "
             f"`false` ({caveat})."
+        )
+    elif "gone" in kinds and not kinds & {"extends"} and not same_entry:
+        summary = (
+            f"The {what} did not keep the tested entry alive a full TTL: a trial entry was gone less than the minimum "
+            "TTL after the read. That read was of the short prefix, not of the whole tested entry, so this says "
+            "nothing about `cache_read_extends_ttl`, which concerns a read of the whole entry (S2 tests it)."
         )
     elif "gone" in kinds and not kinds & {"extends"}:
         summary = (
@@ -1094,7 +1109,7 @@ def _arms(records: list[dict[str, Any]], sid: str) -> list[str]:
                 kind = "long" if "+" in r["prefix_key"] else "short"
                 out.append(f"B: {kind} read at {_h(r)} after the write ({probe}): {_hit(r)}.")
     trials = _trial_reads(records, f"{sid}B", f"{sid}B-ctl")
-    out += ["B: " + line for line in _extension("short read at 11 h", trials)]
+    out += ["B: " + line for line in _extension("short read at 11 h", trials, same_entry=False)]
     return out
 
 

@@ -629,6 +629,37 @@ def shaped_runner(run_dir: Path, lifetime_h, refresh_h: float | None):
     return research.Runner(run_dir, fake, "gpt-6-luna", 10.0, clock, clock.sleep, dry_run=True)
 
 
+def test_an_early_read_that_ran_past_the_minimum_shows_no_extension(tmp_path: Path):
+    # The read planned at 11 h went out at 13 h: the entry was alive unread at the age its control was gone, so its
+    # later hit does not follow from the read. Hand-built rows for S2 and S3 B, then the runner paused 10.5 to 13 h
+    # against entries a read does not refresh (the S2-13h entry happens to live 13.5 h, the others 12.5 h).
+    late = START + 13 * research.H
+    delayed = {"actual_ts": late, "actual_utc": research._iso(late), "hours_after_write": 13}
+    long = {"prefix_key": "S3B-13h+S3B-13h+"}
+    s3 = trial("S3B", 13, {"cached": 5_000, "tokens": 5_000}, FULL | long, MISS | long, early_kw=delayed)
+    for sid, rows in (("S2", trial("S2", 13, FULL, FULL, MISS, early_kw=delayed)), ("S3", s3)):
+        t = START + 13.05 * research.H  # the terminal read just after the delayed one
+        rows[-2] |= {"actual_ts": t, "actual_utc": research._iso(t), "hours_after_write": 13.05}
+        text = " ".join(research.implications(sid, rows))
+        assert "up to 13 h after the tested entry's observed write, past the documented minimum" in text
+        assert "may have outlived its control before it was read: cannot tell" in text
+        assert "supports extension" not in text and "Extension is inconclusive" in text
+    r = shaped_runner(tmp_path / "run", lambda probe: 13.5 if probe.endswith("-S2-13h") else 12.5, None)
+    clock = r.clock
+
+    def paused(seconds: float) -> None:  # the machine slept from 10.5 h to 13 h
+        clock.now += max(seconds, 0.0)
+        if START + 10.5 * research.H < clock.now < START + 13 * research.H:
+            clock.now = START + 13 * research.H
+
+    r.sleep = paused
+    assert r.run({"S2"}) == 0
+    text = section((tmp_path / "run" / "REPORT.md").read_text(), "S2")
+    assert "may have outlived its control before it was read" in text and "supports extension" not in text
+    # the timely control: the same outcomes after a read at 11 h support extension
+    assert "The read at 11 h supports extension" in s2(trial("S2", 13, FULL, FULL, MISS))
+
+
 def test_extension_claims_stay_within_what_the_end_points_measured(tmp_path: Path):
     # Variable retention, no refresh: the trials' entries happen to live 14 h, the controls' 12 h.
     r = shaped_runner(tmp_path / "var", lambda key: 12 if "-ctl-" in key else 14, None)
@@ -1142,7 +1173,10 @@ def test_a_short_read_delayed_past_the_long_entrys_minimum_cannot_show_that_it_i
     # the timely positive control: the same outcomes after a short read at 11 h show the long entry gone
     timely = research.implications("S3", trial("S3B", 13, short_hit, MISS | long, MISS | long))
     assert any("h after the read, less than the minimum TTL: the read did not restart" in x for x in timely)
-    assert any("keep `cache_read_extends_ttl = false`" in x for x in timely)
+    # the short read is no read of the whole long entry, so its miss gives no advice on the setting
+    assert any("B: The short read at 11 h did not keep the tested entry alive a full TTL" in x for x in timely)
+    assert any("says nothing about `cache_read_extends_ttl`" in x for x in timely)
+    assert not any("keep `cache_read_extends_ttl = false`" in x for x in timely)
 
 
 def s5_live_row(report: str, action: str) -> str:

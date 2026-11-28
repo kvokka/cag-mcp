@@ -329,7 +329,9 @@ B asks the short prefix at 11 h and the long one at 13 h or 23 h. Arm A counts t
 the short read hit and the long read read most of its input from the cache (its whole prefix, not only the short
 start), or neither did; each line shows both cached and input token counts. A pair counts only when both reads
 succeeded, every original write of the probe was recorded as billed (in S4 the long one) and no request of the probe
-was sent again after an interrupted attempt; a pair that fails this keeps its line, marked "not counted". The report
+was sent again after an interrupted attempt, and the two reads went out at most 300 s apart by their unrounded
+dispatch times (a pause or a budget stop between the two steps can part them); each line shows both actual read
+times, and a pair that fails this keeps its line, marked "not counted". The report
 gives the number of counted pairs out of the four scheduled and recommends the short request as a stand-in only
 when all four were counted and agreed. The extension questions (S2 and the B arms) run
 one trial per end point (13 h, 23 h), each on its own salt: the write(s), the read at 11 h, one terminal read. Each
@@ -343,7 +345,9 @@ step is done only when the records of all its copies are there, so a step whose 
 again, while a step with copies missing is sent again (its earlier records stay in the journal and the spend, and
 the report uses the complete attempt). The spend is the cost of every record plus, for each copy whose record was
 lost, its share of the worst-case estimate. A run directory refuses to resume with another `--model` or with live
-and dry mode swapped. Late steps run as soon as the process is back; every
+and dry mode swapped. A dry run also keeps the fake client's simulated cache in `fake_cache.json` beside the
+journal, saved after every request, so a resumed process continues the virtual clock and reads the entries the
+stopped one wrote, without sending or charging its requests again. Late steps run as soon as the process is back; every
 record carries the planned and the actual UTC time and the hours since the actual write of the cache entry it
 reads (a read that missed and wrote the entry again counts as a write). That age is unavailable (`n/a` in the
 table) when no write of the probe was observed, for example when the write failed or its response carried no
@@ -376,8 +380,13 @@ A control that lived as long, within 0.25 h, gives "does not show"; a trial whos
 one minimum TTL after the read at 11 h gives "did not keep the entry"; anything else (a missing write, a replayed
 request, a missing or failed control, ages too far apart, a miss a full TTL after the read) is reported as observed
 and the extension as inconclusive, since an entry that simply lives longer than the minimum
-gives the same hits. S5 pairs each prewarm read with the S1 read of the same planned delay and
-shows both actual delays; S6 says when a tail request neither read nor wrote the cache; S7 reports how many copies
+gives the same hits. S5 pairs each prewarm read with the S1 55k read of the same planned delay (1, 11, 12.5 and
+14 h) and shows both actual delays. A pair counts only when both reads succeeded, both original writes (the prewarm
+and the S1 write) were recorded as billed, and neither probe was sent again after an interrupted attempt. A hit and a
+miss count as a difference only when the entry that hit was at least as old as the one that missed; when the entry
+that hit was younger, one shared lifetime between the two ages explains both and the pair is inconclusive.
+"Did not match" needs a counted difference, "matched" needs all four pairs counted and agreeing, and anything else
+is reported as inconclusive; S6 says when a tail request neither read nor wrote the cache; S7 reports how many copies
 succeeded and how many of those billed a write, including none, claims that the provider serialized the cold start
 only when every copy succeeded on a first attempt; when its parallel step was sent again after an interrupted
 attempt it says so (then it need not be a cold start) and gives the count without any inference. S8 lists the usage of the request above 272,000 input tokens and the

@@ -48,6 +48,9 @@ EARLY_READ_H, EXTENSION_ENDS = 11, (13, 23)  # the extension trials: a read at 1
 # A trial and its control are compared only when their terminal reads ran at actual ages this close.
 COMPARABLE_H = 0.25
 CANARY_TS = (1, 6, 12.5, 18)  # the planned hours of the S3 and S4 A pairs
+# An A pair is counted only when its short and long reads went out at most this many seconds apart.
+PAIR_SECONDS = 300
+PREWARM_DELAYS = (1, 11, 12.5, 14)  # the planned hours of the S5 prewarm reads; S1 at 55k reads at each of them
 SCENARIOS = {
     "S1": "Lifetime without reads: write, one read after a delay; prefix sizes 5k, 55k and 220k tokens",
     "S2": "Does a read extend a 12h entry: write, read at 11 h, then at 13 h and 23 h (one trial per end point, each "
@@ -140,7 +143,7 @@ def plan() -> list[dict[str, Any]]:
                     add(sid, p, EARLY_READ_H, "read", short)
                 add(sid, p, end, "read", long)
 
-    for delay in (1, 11, 12.5, 14):
+    for delay in PREWARM_DELAYS:
         p = f"S5-prewarm-{delay:g}h"
         add("S5", p, 0, "prewarm", [[p, 55_000]])
         add("S5", p, delay, "read", [[p, 55_000]])
@@ -294,6 +297,8 @@ class Runner:
             journal = reconcile(load_journal(self.run_dir))
             state["done"] = [s["id"] for s in state["steps"] if s["id"] in journal.done]
             state["spent_usd"] = self.spent = journal.spent
+            if self.dry_run and self.fake_cache_path.is_file():  # the simulated cache lives on with the schedule
+                self.client.load(json.loads(self.fake_cache_path.read_text()))
             self.save(state)
             return state
         state = {
@@ -308,6 +313,21 @@ class Runner:
         }
         self.save(state)
         return state
+
+    @property
+    def fake_cache_path(self) -> Path:
+        return self.run_dir / "fake_cache.json"
+
+    def keep_fake_cache(self) -> None:
+        """A dry run keeps the fake's cache beside the journal after every request, so a resumed process reads the
+        entries the last one wrote (and those of a request it lost) instead of an empty cache."""
+        if not (self.dry_run and hasattr(self.client, "dump")):
+            return
+        with self._lock:
+            self.run_dir.mkdir(parents=True, exist_ok=True)
+            tmp = self.fake_cache_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.client.dump()))
+            os.replace(tmp, self.fake_cache_path)
 
     def save(self, state: dict[str, Any]) -> None:
         self.run_dir.mkdir(parents=True, exist_ok=True)
@@ -374,6 +394,8 @@ class Runner:
             response = provider.create(self.client, req, self.api_key)
         except provider.ProviderError as e:
             return unknown(str(e), not e.unbilled)
+        finally:
+            self.keep_fake_cache()
         if getattr(response, "usage", None) is None:  # no billing data: neither its cost nor its cache effect is known
             return unknown("the response carries no usage: its cost and cache effect are unknown")
         u = provider.usage_of(response)
@@ -559,8 +581,13 @@ def _full_hit(r: dict[str, Any]) -> bool:
 
 
 def _wrote(rows: list[dict[str, Any]], read: dict[str, Any]) -> bool:
-    """A successful write step of the probe billed a write of the prefix that `read` reads."""
-    return any(r["action"] == "write" and r["prefix_key"] == read["prefix_key"] and r["usage"]["written"] for r in rows)
+    """A successful write (or prewarm) step billed a write of the prefix that `read` reads."""
+    return any(
+        r["action"] in ("write", "prewarm")
+        and r["prefix_key"] == read["prefix_key"]
+        and r.get("usage", {}).get("written")
+        for r in rows
+    )
 
 
 def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tuple[str, str]:
@@ -664,17 +691,21 @@ def _arms(records: list[dict[str, Any]], sid: str) -> list[str]:
             continue
         s, lg = short[0], long[0]
         same = _full_hit(s) == _full_hit(lg)  # the long entry lives only if its whole prefix was read
+        apart = abs(lg["actual_ts"] - s["actual_ts"])  # unrounded dispatch times
         why = (
             "a request of the probe was sent again after an interrupted attempt"
             if any(r.get("retry") for r in rows)
             else "no billed original write was recorded"
             if not (_wrote(rows, lg) and (sid == "S4" or _wrote(rows, s)))  # S4 never writes the short prefix alone
+            else f"the reads went out {apart:.0f} s apart, more than {PAIR_SECONDS} s"
+            if apart > PAIR_SECONDS
             else None
         )
         if why is None:
             agree.append(same)
         out.append(
-            f"A, planned {t:g} h, at {_h(lg)}: short [{_hit(s)}, cached {s['usage']['cached']:,} of "
+            f"A, planned {t:g} h, short read at {s['actual_utc']} ({_h(s)} after its write), long read at "
+            f"{lg['actual_utc']} ({_h(lg)}): short [{_hit(s)}, cached {s['usage']['cached']:,} of "
             f"{s['usage']['input']:,}], long [{_hit(lg)}, cached {lg['usage']['cached']:,} of "
             f"{lg['usage']['input']:,}]: {'agree' if same else 'disagree'}"
             + (f" (not counted: {why})." if why else ".")
@@ -705,6 +736,54 @@ def _arms(records: list[dict[str, Any]], sid: str) -> list[str]:
     return out
 
 
+def _prewarm(records: list[dict[str, Any]]) -> list[str]:
+    """Each S5 prewarm read against the S1 55k read of the same planned delay (live jitter keeps the pair), judged
+    on both actual ages: a hit and a miss differ only when the entry that hit was at least as old as the one that
+    missed; otherwise one shared lifetime between the two ages explains both."""
+    out, kinds = [], []
+    for d in PREWARM_DELAYS:
+        pw = _rows(records, probe=f"S5-prewarm-{d:g}h", action="read")
+        c = _rows(records, probe=f"S1-55k-{d:g}h", action="read")
+        if not (pw and c):
+            out.append(f"planned {d:g}h: no pair (a read failed or did not run).")
+            continue
+        pw, c = pw[0], c[0]
+        line = (
+            f"planned {d:g}h: prewarmed entry read at {_h(pw)} [{_hit(pw)}], "
+            f"normal write (S1, 55k) read at {_h(c)} [{_hit(c)}]"
+        )
+        hit, miss = (pw, c) if pw["usage"]["cached"] else (c, pw)
+        if any(r.get("retry") for r in records if r["probe"] in (pw["probe"], c["probe"])):
+            kind, line = "unusable", line + " (not counted: a request was sent again after an interrupted attempt)."
+        elif not (_wrote(records, pw) and _wrote(records, c)) or _age(pw) is None or _age(c) is None:
+            kind, line = "unusable", line + " (not counted: no billed original write was recorded)."
+        elif bool(pw["usage"]["cached"]) == bool(c["usage"]["cached"]):
+            kind, line = "agree", line + ": agree."
+        elif _age(hit) >= _age(miss):
+            kind, line = "differ", line + ": the older entry lived and the younger did not, so their lifetimes differ."
+        else:
+            kind, line = (
+                "shared",
+                line + f": inconclusive, one lifetime between {_h(hit)} and {_h(miss)} explains both.",
+            )
+        kinds.append(kind)
+        out.append(line)
+    n, total = kinds.count("agree"), len(PREWARM_DELAYS)
+    if "differ" in kinds:
+        out.append(
+            f"Prewarmed entries did not match normal writes: their lifetimes differ at {kinds.count('differ')} of "
+            f"{total} planned delays."
+        )
+    elif n == total:
+        out.append(f"Prewarmed entries matched normal writes at all {total} planned delays.")
+    else:
+        out.append(
+            f"Prewarm comparison inconclusive (insufficient data): {n} of {total} planned delays agree; the others "
+            "have no pair, lack usable evidence, or differ in a way one shared lifetime explains."
+        )
+    return out
+
+
 def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[str, Any]] | None = None) -> list[str]:
     """Plain statements derived from the records; no number in them is typed by hand."""
     records = rows if records is None else records
@@ -731,30 +810,7 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
                 )
             elif r["action"] == "read":
                 out.append(f"{r['probe']} read at {_h(r)} after the prewarm or write: {_hit(r)}.")
-        # Pairs by planned delay (the probe name's suffix), so live timing jitter keeps them; actual delays shown.
-        control = {
-            r["probe"].rsplit("-", 1)[1]: r
-            for r in _rows(records, scenario="S1", action="read")
-            if r["probe"].startswith(f"S1-{55_000 // 1000}k-")
-        }
-        pairs = [
-            (r, control[r["probe"].rsplit("-", 1)[1]])
-            for r in ok
-            if r["action"] == "read" and r["probe"].startswith("S5-prewarm") and r["probe"].rsplit("-", 1)[1] in control
-        ]
-        for pw, c in pairs:
-            out.append(
-                f"planned {pw['probe'].rsplit('-', 1)[1]}: prewarmed entry read at {_h(pw)} "
-                f"[{_hit(pw)}], normal write (S1, 55k) read at {_h(c)} [{_hit(c)}]."
-            )
-        if pairs:
-            same = all(bool(pw["usage"]["cached"]) == bool(c["usage"]["cached"]) for pw, c in pairs)
-            out.append(
-                f"Prewarmed entries {'matched' if same else 'did not match'} normal writes at {len(pairs)} planned "
-                "delays."
-            )
-        else:
-            out.append("No S1 control at a planned delay of a prewarm read: insufficient data to compare prewarm.")
+        out += _prewarm(records)
     elif scenario == "S6":
         for r in ok:
             if r["action"] == "tail":

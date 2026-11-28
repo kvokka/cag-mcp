@@ -5,6 +5,7 @@ It answers by quoting the documentation line that shares the most words with the
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
@@ -71,10 +72,20 @@ class FakeClient:
         self.delay = delay
         self.answer = answer
         self.read_extends_12h = read_extends_12h
-        self.cache: dict[tuple[str, str | None, str], tuple[float, str]] = {}  # (model, key, text) -> (expiry, ttl)
+        # (model, key, sha256 of the text) -> (expiry, ttl)
+        self.cache: dict[tuple[str, str | None, str], tuple[float, str]] = {}
         self.calls: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         self.responses = SimpleNamespace(create=self._create)
+
+    def dump(self) -> list[list[Any]]:
+        """The cache as JSON rows, for `load` in a later process."""
+        with self._lock:
+            return [[*key, exp, ttl] for key, (exp, ttl) in self.cache.items()]
+
+    def load(self, rows: list[list[Any]]) -> None:
+        with self._lock:
+            self.cache = {(m, k, d): (exp, ttl) for m, k, d, exp, ttl in rows}
 
     @staticmethod
     def boundaries(request: dict[str, Any]) -> list[tuple[str, str]]:
@@ -96,15 +107,19 @@ class FakeClient:
         options = request.get("prompt_cache_options", {})
         prewarm = options.get("prewarm", False)
         scope = (request["model"], request.get("prompt_cache_key"))
+
+        def key(text: str) -> tuple[str, str | None, str]:
+            return (*scope, hashlib.sha256(text.encode()).hexdigest())
+
         bounds = self.boundaries(request)
         with self._lock:
             now = self.clock()
-            hits = [(t, ttl) for t, ttl in bounds if self.cache.get((*scope, t), (0, ""))[0] > now]
+            hits = [(t, ttl) for t, ttl in bounds if self.cache.get(key(t), (0, ""))[0] > now]
             hit = hits[-1][0] if hits else ""
             if hit:
-                exp, entry_ttl = self.cache[(*scope, hit)]
+                exp, entry_ttl = self.cache[key(hit)]
                 extend = TTL_SECONDS[entry_ttl] if (entry_ttl == "30m" or self.read_extends_12h) else 0
-                self.cache[(*scope, hit)] = (max(exp, now + extend), entry_ttl)
+                self.cache[key(hit)] = (max(exp, now + extend), entry_ttl)
             self.calls.append(request)
         if self.delay:
             time.sleep(self.delay)
@@ -116,8 +131,8 @@ class FakeClient:
             for t, ttl in to_write:
                 written[ttl] += tokens(t) - done
                 done = tokens(t)
-                old = self.cache.get((*scope, t), (0, ttl))[0]
-                self.cache[(*scope, t)] = (max(old, self.clock() + TTL_SECONDS[ttl]), ttl)
+                old = self.cache.get(key(t), (0, ttl))[0]
+                self.cache[key(t)] = (max(old, self.clock() + TTL_SECONDS[ttl]), ttl)
         body = {} if prewarm else self._answer(request, texts)
         output_text = json.dumps(body) if body else ""
         usage = ResponseUsage(

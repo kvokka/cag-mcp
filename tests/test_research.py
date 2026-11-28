@@ -80,6 +80,22 @@ def test_max_usd_guard_stops_and_a_restart_resumes(tmp_path: Path):
     assert len(recs) == len({r["step"] for r in recs}) == len(state["steps"])  # nothing ran twice
     assert state["spent_usd"] == pytest.approx(sum(r["cost_usd"] for r in records(run_dir)))
 
+    # A restart in a new process finds the simulated cache the stopped one left: the same reads hit and the
+    # spend matches a run that never stopped.
+    def outcomes(run_dir: Path) -> dict:
+        return {r["step"]: (r["usage"]["cached"], r["usage"]["written"]) for r in records(run_dir)}
+
+    whole, part = tmp_path / "whole", tmp_path / "part"
+    assert research.main(["--dry-run", "--run-dir", str(whole), "--scenarios", "S2"]) == 0
+    assert research.main(["--dry-run", "--run-dir", str(part), "--scenarios", "S2", "--max-usd", "0.065"]) == 2
+    assert {r["action"] for r in records(part)} == {"write"}  # stopped after the original writes
+    assert research.main(["--dry-run", "--run-dir", str(part), "--scenarios", "S2"]) == 0
+    assert outcomes(part) == outcomes(whole)
+    eleven = [v for k, v in outcomes(part).items() if "@11h:read" in k]
+    assert len(eleven) == 2 and all(cached and not written for cached, written in eleven)
+    spent = [json.loads((d / "schedule.json").read_text())["spent_usd"] for d in (whole, part)]
+    assert spent[0] == pytest.approx(spent[1])
+
 
 def test_smoke_dry_run(tmp_path: Path, capsys):
     assert research.main(["--dry-run", "--smoke", "--run-dir", str(tmp_path)]) == 0
@@ -196,7 +212,7 @@ def test_s3_and_s4_put_the_cache_boundaries_where_each_arm_needs_them(tmp_path: 
     for arm in ("S3", "S4"):
         section = report.split(f"## {arm}")[1].split("## ")[0]
         assert (
-            "A, planned 1 h, at 1 h: short [" in section
+            "(1 h after its write), long read at " in section
             and "4 of 4 scheduled pairs" in section
             and "B: short read at 11 h" in section
             and "B: long read at 13 h" in section
@@ -325,6 +341,8 @@ def rec(
         "scenario": scenario,
         "action": action,
         "hours_after_write": hours,
+        "actual_ts": START + hours * research.H,
+        "actual_utc": research._iso(START + hours * research.H),
         "prefix_tokens": tokens,
         "prefix_key": probe,
         "ttl": "12h",
@@ -444,6 +462,24 @@ def test_an_incomplete_canary_comparison_is_no_stand_in():
         assert "cached 54,000 of 55,000]: agree (not counted: " in pair_line(lines, 18) and why in pair_line(lines, 18)
         assert any("3 of 4 scheduled pairs" in x and "insufficient data" in x for x in lines)
         assert not any("stand in for" in line for line in lines)
+
+
+def test_a_canary_pair_whose_long_read_went_out_hours_later_is_not_counted(tmp_path: Path, monkeypatch):
+    r, _ = runner(tmp_path / "run")
+    request = research.Runner.request
+
+    def late_long(self, run_id, step):  # the long read planned at 1 h waits until 5 h
+        if step["probe"] == "S3A-1h" and step["action"] == "read" and len(step["prefix"]) == 2:
+            r.clock.now = START + 5 * research.H
+        return request(self, run_id, step)
+
+    monkeypatch.setattr(research.Runner, "request", late_long)
+    assert r.run({"S3"}) == 0
+    s3 = section((tmp_path / "run" / "REPORT.md").read_text(), "S3")
+    line = next(x for x in s3.splitlines() if x.startswith("- A, planned 1 h"))
+    assert "(1 h after its write), long read at " in line and "(5 h)" in line
+    assert line.endswith(": agree (not counted: the reads went out 14400 s apart, more than 300 s).")
+    assert "3 of 4 scheduled pairs are complete and valid" in s3 and "stand in for" not in s3
 
 
 def test_a_long_read_that_hit_only_its_short_start_is_no_long_prefix_hit():
@@ -597,13 +633,81 @@ def test_s6_without_cache_activity_reports_no_write():
     assert "nothing was read from or written to the cache" in line and "billed again" not in line
 
 
+def prewarm_pair(d: float, s1_age: float, s5_age: float, s1: dict, s5: dict) -> list[dict]:
+    """The S1 55k probe and the S5 prewarm probe of planned delay `d`: each original write, then its read."""
+    p1, p5 = f"S1-55k-{d:g}h", f"S5-prewarm-{d:g}h"
+    return [
+        rec(p1, "write", 0, written=55_000, planned=0),
+        rec(p5, "prewarm", 0, written=55_000, planned=0),
+        rec(p1, "read", s1_age, planned=d, **s1),
+        rec(p5, "read", s5_age, planned=d, **s5),
+    ]
+
+
 def test_s5_pairs_by_planned_delay_despite_live_jitter():
-    s1 = [rec("S1-55k-1h", "read", 0.98, cached=1), rec("S1-55k-12.5h", "read", 12.53)]
-    s5 = [rec("S5-prewarm-1h", "read", 1.02, cached=1), rec("S5-prewarm-12.5h", "read", 12.49, cached=1)]
-    lines = research.implications("S5", s5, s1 + s5)
-    assert "planned 1h: prewarmed entry read at 1.02 h [read], normal write (S1, 55k) read at 0.98 h [read]." in lines
-    assert any("did not match normal writes at 2 planned delays" in line for line in lines)
-    assert any("insufficient data" in line for line in research.implications("S5", s5))
+    hit = {"cached": 54_000}
+    rows = prewarm_pair(1, 0.98, 1.02, hit, hit) + prewarm_pair(12.5, 12.53, 12.55, MISS, hit)
+    lines = research.implications("S5", [r for r in rows if r["scenario"] == "S5"], rows)
+    assert (
+        "planned 1h: prewarmed entry read at 1.02 h [read], normal write (S1, 55k) read at 0.98 h [read]: agree."
+        in lines
+    )
+    assert any("their lifetimes differ" in x for x in lines if x.startswith("planned 12.5h"))  # the older one lived
+    assert any("did not match normal writes: their lifetimes differ at 1 of 4" in line for line in lines)
+    assert any("insufficient data" in line for line in research.implications("S5", rows[1::2]))
+    every = [r for d in research.PREWARM_DELAYS for r in prewarm_pair(d, d, d, hit, hit)]
+    assert "Prewarmed entries matched normal writes at all 4 planned delays." in research.implications("S5", every)
+    # A pair without its original write, or with a replayed request, keeps its line but is not counted.
+    for broken in (
+        [r for r in every if not (r["probe"] == "S5-prewarm-14h" and r["action"] == "prewarm")],
+        [r | {"retry": True} if r["probe"] == "S1-55k-14h" else r for r in every],
+    ):
+        lines = research.implications("S5", broken)
+        assert any(x.startswith("planned 14h") and "(not counted: " in x for x in lines)
+        assert any("3 of 4 planned delays agree" in x and "insufficient data" in x for x in lines)
+
+
+def test_a_late_prewarm_read_explained_by_one_shared_lifetime_is_inconclusive(tmp_path: Path, monkeypatch):
+    # Prewarmed and ordinary entries both live 13.1 h; the prewarm read planned at 12.5 h goes out an hour late.
+    r = natural_lifetime_runner(tmp_path / "run", monkeypatch, 13.1, read_extends=False)
+    request = research.Runner.request
+
+    def late(self, run_id, step):
+        if step["probe"] == "S5-prewarm-12.5h" and step["action"] == "read":
+            r.clock.now += research.H
+        return request(self, run_id, step)
+
+    monkeypatch.setattr(research.Runner, "request", late)
+    assert r.run({"S1", "S5"}) == 0
+    s5 = section((tmp_path / "run" / "REPORT.md").read_text(), "S5")
+    assert (
+        "planned 12.5h: prewarmed entry read at 13.5 h [no read, write], normal write (S1, 55k) read at 12.5 h " in s5
+    )
+    assert "one lifetime between 12.5 h and 13.5 h explains both" in s5
+    assert "did not match" not in s5 and "3 of 4 planned delays agree" in s5
+
+
+def test_prewarmed_entries_that_die_sooner_than_normal_writes_do_not_match(tmp_path: Path, monkeypatch):
+    # A fake whose prewarmed entries live 12 h while ordinary writes live 13.1 h: at 12.5 h only S1 hits.
+    r = natural_lifetime_runner(tmp_path / "run", monkeypatch, 13.1, read_extends=False)
+    create = r.client._create
+
+    def short_prewarm(**request):
+        out = create(**request)
+        if request["prompt_cache_options"].get("prewarm"):
+            scope = (request["model"], request["prompt_cache_key"])
+            for key, (exp, ttl) in r.client.cache.items():
+                if key[:2] == scope:
+                    r.client.cache[key] = (exp - 1.1 * research.H, ttl)
+        return out
+
+    r.client.responses.create = short_prewarm
+    assert r.run({"S1", "S5"}) == 0
+    s5 = section((tmp_path / "run" / "REPORT.md").read_text(), "S5")
+    assert (
+        "planned 12.5h: prewarmed entry read at 12.5 h [no read, write], normal write (S1, 55k) read at 12.5 h " in s5
+    )
+    assert "their lifetimes differ" in s5 and "did not match normal writes" in s5
 
 
 def test_s7_reports_zero_successful_replicas_as_observed():

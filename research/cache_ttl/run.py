@@ -535,7 +535,14 @@ def _age(r: dict[str, Any]) -> float | None:
 
 def _h(r: dict[str, Any]) -> str:
     """The rounded age for display."""
-    return "an unknown age (no write observed)" if r["hours_after_write"] is None else f"{r['hours_after_write']:g} h"
+    if r["hours_after_write"] is None:
+        return "an unknown age (no write observed)"
+    if r.get("retry") and r["action"] not in ("write", "prewarm", "parallel"):
+        # the lost attempt of this very step may have rewritten the entry it read
+        return (
+            f"{r['hours_after_write']:g} h from the observed write (replayed: the lost attempt may have written later)"
+        )
+    return f"{r['hours_after_write']:g} h"
 
 
 def _hours(rows: list[dict[str, Any]]) -> str:

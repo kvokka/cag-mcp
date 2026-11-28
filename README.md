@@ -355,7 +355,9 @@ record carries the planned and the actual UTC time and the hours since the actua
 reads (a read that missed and wrote the entry again counts as a write). That age is unavailable (`n/a` in the
 table) when no write of the probe was observed, for example when the write failed or its response carried no
 `usage`. The report compares ages from the unrounded timestamps (`actual_ts`, `write_ts`) and rounds them only for
-display. A row whose step was sent again after an interrupted attempt is marked "replayed" in the table. A
+display. A row whose step was sent again after an interrupted attempt is marked "replayed" in the table, and wherever the
+report lists the age of such a read it says that the age counts from the observed write while the lost attempt may
+have written the entry later. A
 lifetime conclusion (S1, S8) leaves out reads of unknown age and the reads of a probe that was sent
 again after an interrupted attempt, and says which reads it left out; their rows and cost stay in the table. It says
 that no warm-up is needed within the minimum TTL only when a counted read inside the minimum hit and none missed,

@@ -660,6 +660,8 @@ def test_a_replayed_terminal_read_that_hits_the_lost_attempts_write_is_no_extens
     assert replay and replay[0]["usage"]["cached"] and replay[0]["hours_after_write"] == 13  # hit the lost write
     assert "S2-13h" in text  # the row is kept in the table
     assert "sent again after an interrupted attempt" in text and "A read extends" not in text
+    # its listed age counts from the observed write and says so
+    assert "read at 13 h from the observed write (replayed: the lost attempt may have written later)" in text
 
 
 def test_s6_without_cache_activity_reports_no_write():

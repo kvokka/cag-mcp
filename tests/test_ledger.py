@@ -1,10 +1,12 @@
 import threading
 from pathlib import Path
 
+import pytest
+
 from cag_mcp import store
 from cag_mcp.engine import Engine
 from cag_mcp.fake import FakeClient, tokens
-from cag_mcp.provider import Usage, cost_usd, prices_for, usage_of
+from cag_mcp.provider import Usage, build_request, cost_usd, prices_for, usage_of
 
 from .conftest import PROJECT_TOML, write
 
@@ -55,21 +57,60 @@ def test_prediction_and_mismatch_counts(tmp_path: Path):
 def test_usage_of_reads_the_sdk_fields_and_cost():
     fake = FakeClient(clock=lambda: 0.0)
     prefix = "p" * 8000
-    req = {"input": [{"role": "developer", "content": prefix}, {"role": "user", "content": "Question: q"}]}
-    u1 = usage_of(fake.responses.create(**req, prompt_cache_options={"ttl": "12h"}))
+
+    def req(*tail, cache=True):
+        return build_request(model="m", prefix=prefix, tail=list(tail), ttl="12h", effort=None, cache=cache)
+
+    u1 = usage_of(fake.responses.create(**req("Question: q")))
     assert u1.written == u1.written_12h == 2000 and u1.cached == 0
-    u2 = usage_of(fake.responses.create(**req, prompt_cache_options={"ttl": "12h"}))
+    u2 = usage_of(fake.responses.create(**req("Question: another one")))
     assert u2.cached == 2000 and u2.written == 0
     luna = prices_for("gpt-6-luna")
-    assert cost_usd(Usage(input=1_000_000), luna) == 0.10
-    assert round(cost_usd(Usage(input=1_000_000, written=1_000_000, written_12h=1_000_000), luna), 6) == 0.25
-    assert round(cost_usd(Usage(input=1_000_000, cached=1_000_000, output=1_000_000), luna), 6) == 0.51
+    assert cost_usd(Usage(input=100_000), luna) == 0.01
+    assert round(cost_usd(Usage(input=100_000, written=100_000, written_12h=100_000), luna), 8) == 0.025
+    assert round(cost_usd(Usage(input=100_000, cached=100_000, output=100_000), luna), 8) == 0.051
     assert prices_for("unknown-model") is None and cost_usd(Usage(input=5), None) is None
     assert prices_for("x", {"x": {"input": 1, "cached_input": 0.1, "output": 2}}) == {
         "input": 1,
         "cached_input": 0.1,
         "output": 2,
     }
+
+
+def test_the_cache_boundary_is_the_end_of_the_snapshot():
+    fake = FakeClient(clock=lambda: 0.0)
+    prefix = "p" * 8000
+    overlay = "<overlay>" + "o" * 6000 + "</overlay>"
+    requests = [
+        build_request(model="m", prefix=prefix, tail=tail, ttl="12h", effort=None, cache_key="k")
+        for tail in (["Question: one"], [overlay, "Question: two"], ["Question: three"])
+    ]
+    for r in requests:
+        assert r["prompt_cache_options"]["mode"] == "explicit"
+        assert FakeClient.boundaries(r) == [(prefix, "12h")]  # the overlay and the question are after it
+    usages = [usage_of(fake.responses.create(**r)) for r in requests]
+    assert [(u.cached, u.written) for u in usages] == [(0, 2000), (2000, 0), (2000, 0)]
+    # Another model or cache key does not share the entry.
+    other = build_request(model="m2", prefix=prefix, tail=["Question: one"], ttl="12h", effort=None, cache_key="k")
+    assert usage_of(fake.responses.create(**other)).cached == 0
+    # The no-cache baseline sends no breakpoint at all and neither reads nor writes.
+    plain = build_request(model="m", prefix=prefix, tail=["Question: one"], ttl="12h", effort=None, cache=False)
+    assert FakeClient.boundaries(plain) == []
+    assert not any("prompt_cache_breakpoint" in b for b in plain["input"][0]["content"])
+    u = usage_of(fake.responses.create(**plain))
+    assert (u.cached, u.written) == (0, 0)
+
+
+def test_requests_above_272k_input_tokens_are_billed_at_the_long_prompt_rate():
+    luna = prices_for("gpt-6-luna")
+    base = cost_usd(Usage(input=272_000, cached=200_000, output=1000), luna)
+    assert base == pytest.approx((72_000 * 0.10 + 200_000 * 0.01 + 1000 * 0.50) / 1e6)
+    long = cost_usd(Usage(input=272_001, cached=200_000, output=1000), luna)
+    assert long == pytest.approx((2 * (72_001 * 0.10 + 200_000 * 0.01) + 1.5 * 1000 * 0.50) / 1e6)
+    written = cost_usd(Usage(input=300_000, written=300_000, written_12h=300_000), luna)
+    assert written == pytest.approx(2 * 300_000 * 2.5 * 0.10 / 1e6)
+    # A sum of standard-tier requests keeps its tier.
+    assert cost_usd(Usage(input=400_000), luna, long=False) == pytest.approx(0.04)
 
 
 def test_cold_write_is_serialized_with_a_file_lock(project, env, clock):
@@ -94,7 +135,7 @@ def test_cold_write_is_serialized_with_a_file_lock(project, env, clock):
 def test_without_the_lock_parallel_cold_requests_each_pay_a_write(tmp_path: Path, clock):
     """Control for the test above: the fake bills a write to every concurrent cold request."""
     fake = FakeClient(clock=clock, delay=0.1)
-    req = {"input": [{"role": "developer", "content": "p" * 8000}, {"role": "user", "content": "q"}]}
+    req = build_request(model="m", prefix="p" * 8000, tail=["q"], ttl="12h", effort=None)
     usages = []
     threads = [threading.Thread(target=lambda: usages.append(usage_of(fake.responses.create(**req)))) for _ in range(3)]
     for t in threads:

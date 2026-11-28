@@ -108,17 +108,29 @@ class Engine:
     def _cdir(self, s: Settings) -> Path:
         return store.corpus_dir(s.state_dir, self.project_root, s.name)
 
-    def choose(self, s: Settings, sel: Selection) -> Choice:
+    def inventory(self, s: Settings) -> list[tuple[store.Snapshot, store.Ledger]]:
+        """The corpus's snapshots with their ledgers, read once."""
+        return store.snapshots_with_ledgers(self._cdir(s))
+
+    def choose(
+        self, s: Settings, sel: Selection, inventory: list[tuple[store.Snapshot, store.Ledger]] | None = None
+    ) -> Choice:
         """Among snapshots predicted alive, the smallest overlay within both limits; else a new snapshot."""
         now = self.clock()
-        live = []
-        for snap in store.snapshots(self._cdir(s)):
-            lg = snap.ledger()
-            if snap.model == s.model and lg.pinned and _overlay_for(snap, sel, s).empty:
-                return Choice(snap, Overlay(), "built by rebuild for this checkout")
-            if snap.model == s.model and lg.alive(now, s.cache_read_extends_ttl):
-                live.append((_overlay_for(snap, sel, s), -(lg.last_write or 0), snap.id, snap, lg))
+        live, same_files = [], None
+        for snap, lg in self.inventory(s) if inventory is None else inventory:
+            if snap.model != s.model:
+                continue
+            ov = _overlay_for(snap, sel, s)
+            if lg.pinned and ov.empty:
+                return Choice(snap, ov, "built by rebuild for this checkout")
+            if lg.alive(now, s.cache_read_extends_ttl):
+                live.append((ov, -(lg.last_write or 0), snap.id, snap, lg))
+            elif ov.empty:
+                same_files = snap
         if not live:
+            if same_files:  # the stored prefix is reused instead of rendering the same one again
+                return Choice(same_files, Overlay(), "no snapshot with a live cache; same files as a stored snapshot")
             return Choice(None, Overlay(), "no snapshot with a live cache")
         ov, _, _, snap, lg = min(live, key=lambda t: (t[0].size, t[1], t[2]))
         if ov.empty:
@@ -171,6 +183,8 @@ class Engine:
         s = self._settings(cfg, corpus)
         sel = self._select(s)
         choice = self.choose(s, sel)
+        if choice.snapshot and not store.claim(choice.snapshot, self.clock()):
+            choice = Choice(None, Overlay(), "the chosen snapshot was removed by cleanup")
         snap = choice.snapshot or self._build(s, sel)
         tail = ([choice.overlay.text] if not choice.overlay.empty else []) + [f"Question: {question.strip()}"]
         request = provider.build_request(
@@ -238,8 +252,8 @@ class Engine:
         except CorpusError as e:
             return "\n".join(out + [f"error: {e}"])
         nbytes = sum(len(t.encode()) for t in sel.files.values())
-        snaps = store.snapshots(self._cdir(s))
-        ledgers = {snap.id: snap.ledger() for snap in snaps}
+        inventory = self.inventory(s)
+        ledgers = {snap.id: lg for snap, lg in inventory}
         measured = [lg.bytes_per_token for lg in ledgers.values() if lg.bytes_per_token]
         ratio = measured[-1] if measured else store.DEFAULT_BYTES_PER_TOKEN
         est = _tokens(nbytes, ratio)
@@ -251,16 +265,19 @@ class Engine:
         elif est > s.long_prompt_tokens:
             warnings.append(f"the corpus is over long_prompt_tokens ({s.long_prompt_tokens:,})")
 
-        choice = self.choose(s, sel)
+        choice = self.choose(s, sel, inventory)
         if choice.snapshot is None:
             out.append(f"snapshot in use: none ({choice.reason}); the next question builds one")
         else:
             snap, lg = choice.snapshot, ledgers[choice.snapshot.id]
             exp = lg.expires(s.cache_read_extends_ttl)
-            out.append(
-                f"snapshot in use: {snap.id}, age {_age(now - lg.created)}, cache predicted alive until "
-                f"{_utc(exp)} ({choice.reason})"
-            )
+            if exp is None:
+                cache = "provider cache not written yet; the next question writes it"
+            elif exp > now:
+                cache = f"cache predicted alive until {_utc(exp)}"
+            else:
+                cache = f"cache predicted expired since {_utc(exp)}; the next question writes it again"
+            out.append(f"snapshot in use: {snap.id}, age {_age(now - lg.created)}, {cache} ({choice.reason})")
             ov_tokens = _tokens(choice.overlay.size, lg.ratio())
             pct = f"{s.overlay_max_percent}% = {lg.prefix_tokens() * s.overlay_max_percent // 100:,} tokens"
             out.append(
@@ -277,23 +294,16 @@ class Engine:
         totals = {k: sum(lg.tokens.get(k, 0) for lg in ledgers.values()) for k in store.TOKEN_KINDS}
         requests = sum(lg.requests for lg in ledgers.values())
         costs = [
-            provider.cost_usd(
-                provider.Usage(
-                    input=lg.tokens["uncached"] + lg.tokens["cached"] + lg.tokens["written"],
-                    cached=lg.tokens["cached"],
-                    written=lg.tokens["written"],
-                    written_30m=lg.tokens.get("written_30m", 0),
-                    written_12h=lg.tokens.get("written_12h", 0),
-                    output=lg.tokens["output"],
-                ),
-                provider.prices_for(snap.model, s.prices),
-                lg.ttl,
+            provider.cost_usd(_usage_sum(part), provider.prices_for(snap.model, s.prices), lg.ttl, long)
+            for snap, lg in inventory
+            for part, long in (
+                ({k: v - lg.tokens_long.get(k, 0) for k, v in lg.tokens.items()}, False),
+                (lg.tokens_long, True),
             )
-            for snap, lg in ((snap, ledgers[snap.id]) for snap in snaps)
         ]
         cost = "unknown (no prices for the model; tokens only)" if None in costs else f"${sum(costs):.4f}"
         out.append(
-            f"cumulative over {len(snaps)} local snapshots, {requests} requests: uncached {totals['uncached']:,}, "
+            f"cumulative over {len(inventory)} local snapshots, {requests} requests: uncached {totals['uncached']:,}, "
             f"cached {totals['cached']:,}, written {totals['written']:,}, output {totals['output']:,}; "
             f"estimated cost {cost}"
         )
@@ -306,6 +316,19 @@ class Engine:
         return "\n".join(out)
 
 
+def _usage_sum(tokens: dict[str, int]) -> provider.Usage:
+    """Cumulative ledger tokens as one Usage, for pricing."""
+    t = {k: tokens.get(k, 0) for k in store.TOKEN_KINDS}
+    return provider.Usage(
+        input=t["uncached"] + t["cached"] + t["written"],
+        cached=t["cached"],
+        written=t["written"],
+        written_30m=t["written_30m"],
+        written_12h=t["written_12h"],
+        output=t["output"],
+    )
+
+
 def _age(seconds: float) -> str:
     minutes = int(seconds // 60)
     return (
@@ -315,5 +338,5 @@ def _age(seconds: float) -> str:
     )
 
 
-def _utc(ts: float | None) -> str:
-    return "never" if ts is None else datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%d %H:%M UTC")
+def _utc(ts: float) -> str:
+    return datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%d %H:%M UTC")

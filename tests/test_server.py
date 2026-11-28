@@ -63,7 +63,7 @@ def test_ask_status_rebuild(engine, project, fake):
     assert "docs/install.md:4-4" in text(second)
     assert len(fake.calls) == 2 and "hotfix" not in fake.calls[1]["input"][-1]["content"]  # nothing carried over
     request = fake.calls[0]
-    assert request["model"] == "gpt-6-luna" and request["prompt_cache_options"] == {"ttl": "12h"}
+    assert request["model"] == "gpt-6-luna" and request["prompt_cache_options"] == {"mode": "explicit", "ttl": "12h"}
     assert request["reasoning"] == {"effort": "none"} and request["text"]["format"]["type"] == "json_schema"
     assert request["store"] is False
     s = text(status)

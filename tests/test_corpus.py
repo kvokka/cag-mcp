@@ -83,4 +83,4 @@ def test_prefix_is_byte_identical_across_runs_and_checkout_locations(tmp_path: P
     clock.advance(60)
     eng.ask("Who approves a hotfix?")
     stored = next((Path(env["XDG_CACHE_HOME"]) / "cag-mcp").glob("*/default/*/prefix.txt")).read_bytes()
-    assert [c["input"][0]["content"].encode() for c in fake.calls] == [stored, stored]
+    assert [c["input"][0]["content"][0]["text"].encode() for c in fake.calls] == [stored, stored]

@@ -20,7 +20,7 @@ from openai.types.responses.response_usage import (
     ResponseUsage,
 )
 
-from cag_mcp.provider import MIN_CACHEABLE_TOKENS, TTL_SECONDS
+from cag_mcp.provider import MIN_CACHEABLE_TOKENS, TTL_SECONDS, blocks_of
 
 _FILE_RE = re.compile(r'<file path="([^"]*)"(?: status="[a-z]+")?>\n(.*?)\n</file>', re.S)
 _DIFF_RE = re.compile(r'<diff path="([^"]*)">\n(.*?)</diff>', re.S)
@@ -34,8 +34,11 @@ def tokens(text: str) -> int:
 class FakeClient:
     """`client.responses.create(**request)` with the request shape of provider.build_request.
 
-    Everything but the last message is cacheable. A request reads the longest live cached entry that is a prefix
-    of its cacheable part; an entry is written when the request ends, so parallel cold requests all pay a write.
+    The cache follows the wire format: a request's cache boundaries are its content blocks that carry a
+    `prompt_cache_breakpoint`, plus, unless `prompt_cache_options.mode` is `explicit`, an implicit one after the
+    whole input. Entries are keyed by model, `prompt_cache_key` and the exact text up to a boundary; a request
+    reads the longest live entry that ends at one of its own boundaries and writes the boundaries of at least
+    MIN_CACHEABLE_TOKENS after that. An entry is written when the request ends, so parallel cold requests all pay.
     """
 
     def __init__(
@@ -49,44 +52,62 @@ class FakeClient:
         self.delay = delay
         self.answer = answer
         self.read_extends_12h = read_extends_12h
-        self.cache: dict[str, float] = {}  # cacheable text -> expiry
+        self.cache: dict[tuple[str, str | None, str], tuple[float, str]] = {}  # (model, key, text) -> (expiry, ttl)
         self.calls: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         self.responses = SimpleNamespace(create=self._create)
 
-    def _create(self, **request: Any) -> Any:
-        texts = [item["content"] for item in request["input"]]
-        cacheable, last = "".join(texts[:-1]), texts[-1]
+    @staticmethod
+    def boundaries(request: dict[str, Any]) -> list[tuple[str, str]]:
+        """(text up to the boundary, its ttl) for every cache boundary of the request, shortest first."""
         options = request.get("prompt_cache_options", {})
-        ttl, prewarm = options.get("ttl", "30m"), options.get("prewarm", False)
-        if options.get("mode") == "explicit":  # no explicit breakpoints are ever sent: caching is off
-            cacheable, last = "", "".join(texts)
+        request_ttl = options.get("ttl", "30m")
+        out, text = [], ""
+        for block in blocks_of(request):
+            text += block["text"]
+            if bp := block.get("prompt_cache_breakpoint"):
+                out.append((text, bp.get("ttl", request_ttl)))
+        if options.get("mode") != "explicit":
+            out = out[-3:] + ([(text, request_ttl)] if not out or out[-1][0] != text else [])
+        return out[-4:]
+
+    def _create(self, **request: Any) -> Any:
+        texts = [b["text"] for b in blocks_of(request)]
+        full = "".join(texts)
+        options = request.get("prompt_cache_options", {})
+        prewarm = options.get("prewarm", False)
+        scope = (request["model"], request.get("prompt_cache_key"))
+        bounds = self.boundaries(request)
         with self._lock:
             now = self.clock()
-            hit = max(
-                (k for k, exp in self.cache.items() if exp > now and cacheable.startswith(k)), key=len, default=""
-            )
+            hits = [(t, ttl) for t, ttl in bounds if self.cache.get((*scope, t), (0, ""))[0] > now]
+            hit = hits[-1][0] if hits else ""
             if hit:
-                extend = now + TTL_SECONDS["30m"]
-                self.cache[hit] = max(self.cache[hit], extend if not self.read_extends_12h else now + TTL_SECONDS[ttl])
+                exp, entry_ttl = self.cache[(*scope, hit)]
+                extend = TTL_SECONDS[entry_ttl] if (entry_ttl == "30m" or self.read_extends_12h) else 0
+                self.cache[(*scope, hit)] = (max(exp, now + extend), entry_ttl)
             self.calls.append(request)
         if self.delay:
             time.sleep(self.delay)
         cached = tokens(hit) if hit else 0
-        written = 0
-        if tokens(cacheable) >= MIN_CACHEABLE_TOKENS and cacheable != hit:
-            written = tokens(cacheable) - cached
-            with self._lock:
-                self.cache[cacheable] = max(self.cache.get(cacheable, 0), self.clock() + TTL_SECONDS[ttl])
+        to_write = [(t, ttl) for t, ttl in bounds if len(t) > len(hit) and tokens(t) >= MIN_CACHEABLE_TOKENS]
+        written = {"30m": 0, "12h": 0}
+        done = cached
+        with self._lock:
+            for t, ttl in to_write:
+                written[ttl] += tokens(t) - done
+                done = tokens(t)
+                old = self.cache.get((*scope, t), (0, ttl))[0]
+                self.cache[(*scope, t)] = (max(old, self.clock() + TTL_SECONDS[ttl]), ttl)
         body = {} if prewarm else self._answer(request, texts)
         output_text = json.dumps(body) if body else ""
         usage = ResponseUsage(
-            input_tokens=tokens(cacheable) + tokens(last),
+            input_tokens=max(tokens(full), done),
             input_tokens_details=InputTokensDetails(
                 cached_tokens=cached,
-                cache_write_tokens=written,
+                cache_write_tokens=written["30m"] + written["12h"],
                 cache_write_tokens_details=InputTokensDetailsCacheWriteTokensDetails(
-                    ttl_30m_tokens=written if ttl == "30m" else 0, ttl_12h_tokens=written if ttl == "12h" else 0
+                    ttl_30m_tokens=written["30m"], ttl_12h_tokens=written["12h"]
                 ),
             ),
             output_tokens=0 if prewarm else tokens(output_text),

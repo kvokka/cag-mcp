@@ -23,6 +23,10 @@ LOWEST_REASONING_EFFORT: dict[str, str] = {"gpt-6-luna": "none", "gpt-6.1-terra"
 # A cache write is billed instead of ordinary input at this multiple of the input price (prompt-caching guide).
 WRITE_MULTIPLIER = {"30m": 1.25, "12h": 2.5}
 TTL_SECONDS = {"30m": 30 * 60, "12h": 12 * 3600}
+# Both model pages: a request with more than 272,000 input tokens is billed 2x for input (cached and written
+# included) and 1.5x for output, for the whole request.
+LONG_PROMPT_THRESHOLD = 272_000
+LONG_PROMPT_MULTIPLIERS = (2.0, 1.5)
 MIN_CACHEABLE_TOKENS = 1024
 
 ANSWER_SCHEMA: dict[str, Any] = {
@@ -62,7 +66,7 @@ class Usage:
     output: int = 0
 
     @property
-    def uncached(self) -> int:
+    def uncached(self) -> int:  # the prompt-caching guide: uncached input = input - cached - written
         return max(self.input - self.cached - self.written, 0)
 
 
@@ -83,7 +87,7 @@ def make_client(provider: str, api_key: str | None, url: str) -> Any:
 def build_request(
     *,
     model: str,
-    prefix: str,
+    prefix: str | list[str],
     tail: list[str],
     ttl: str,
     effort: str | None,
@@ -92,14 +96,22 @@ def build_request(
     structured: bool = True,
     cache: bool = True,
 ) -> dict[str, Any]:
-    """The prefix goes first, unchanged, so it can be cached; each `tail` part is a later user message.
+    """The prefix goes first, unchanged; each `tail` part (overlay, question) is a later user message.
 
-    `cache=False` disables prompt caching: explicit mode without breakpoints (PromptCacheOptions.mode docs).
+    Caching is explicit (`prompt_cache_options.mode`): every prefix part is a content block that ends with a
+    `prompt_cache_breakpoint`, so the cache boundary is the end of the prefix and never moves into the tail.
+    The implicit breakpoint would sit after the latest message, the question. `cache=False` sends no breakpoint,
+    which disables prompt caching.
     """
+    parts = [prefix] if isinstance(prefix, str) else prefix
+    blocks = [
+        {"type": "input_text", "text": part} | ({"prompt_cache_breakpoint": {"mode": "explicit"}} if cache else {})
+        for part in parts
+    ]
     request: dict[str, Any] = {
         "model": model,
-        "input": [{"role": "developer", "content": prefix}] + [{"role": "user", "content": t} for t in tail],
-        "prompt_cache_options": {"ttl": ttl} if cache else {"mode": "explicit"},
+        "input": [{"role": "developer", "content": blocks}] + [{"role": "user", "content": t} for t in tail],
+        "prompt_cache_options": {"mode": "explicit", "ttl": ttl} if cache else {"mode": "explicit"},
         "store": False,
     }
     if prewarm:
@@ -115,8 +127,17 @@ def build_request(
     return request
 
 
+def blocks_of(request: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every input item as content blocks, in order: `{"type": "input_text", "text": ...}`."""
+    out = []
+    for item in request["input"]:
+        content = item["content"]
+        out += [{"type": "input_text", "text": content}] if isinstance(content, str) else content
+    return out
+
+
 def request_bytes(request: dict[str, Any]) -> int:
-    return sum(len(item["content"].encode()) for item in request["input"])
+    return sum(len(b["text"].encode()) for b in blocks_of(request))
 
 
 def redact(message: str, *secrets: str | None) -> str:
@@ -174,10 +195,21 @@ def prices_for(model: str, overrides: dict[str, dict[str, float]] | None = None)
     return table if {"input", "cached_input", "output"} <= table.keys() else None
 
 
-def cost_usd(usage: Usage, prices: dict[str, float] | None, default_ttl: str = "12h") -> float | None:
-    """Estimated cost; None when the model has no known prices."""
+def is_long(input_tokens: int) -> bool:
+    return input_tokens > LONG_PROMPT_THRESHOLD
+
+
+def cost_usd(
+    usage: Usage, prices: dict[str, float] | None, default_ttl: str = "12h", long: bool | None = None
+) -> float | None:
+    """Estimated cost of one request; None when the model has no known prices.
+
+    `long` is the price tier; by default it follows `usage.input`. Pass it when `usage` sums several requests.
+    """
     if prices is None:
         return None
+    long = is_long(usage.input) if long is None else long
+    input_x, output_x = LONG_PROMPT_MULTIPLIERS if long else (1.0, 1.0)
     split = usage.written_30m + usage.written_12h
     unsplit = max(usage.written - split, 0)  # writes without the per-TTL split: bill at the configured TTL
     write_units = (
@@ -186,8 +218,6 @@ def cost_usd(usage: Usage, prices: dict[str, float] | None, default_ttl: str = "
         + unsplit * WRITE_MULTIPLIER[default_ttl]
     )
     return (
-        usage.uncached * prices["input"]
-        + write_units * prices["input"]
-        + usage.cached * prices["cached_input"]
-        + usage.output * prices["output"]
+        input_x * ((usage.uncached + write_units) * prices["input"] + usage.cached * prices["cached_input"])
+        + output_x * usage.output * prices["output"]
     ) / 1_000_000

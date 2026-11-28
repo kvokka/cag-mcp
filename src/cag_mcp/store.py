@@ -19,7 +19,7 @@ from pathlib import Path
 
 from cag_mcp.config import git
 from cag_mcp.corpus import INSTRUCTIONS, render_prefix
-from cag_mcp.provider import TTL_SECONDS, Usage
+from cag_mcp.provider import TTL_SECONDS, Usage, is_long
 
 DEFAULT_BYTES_PER_TOKEN = 4.0
 UNUSED_SNAPSHOT_SECONDS = 7 * 24 * 3600
@@ -65,6 +65,7 @@ class Ledger:
     bytes_per_token: float | None = None  # measured from usage after the first request
     requests: int = 0
     tokens: dict[str, int] = field(default_factory=lambda: dict.fromkeys(TOKEN_KINDS, 0))
+    tokens_long: dict[str, int] = field(default_factory=dict)  # the part of `tokens` billed at the long-prompt rate
     last_request: dict[str, int] = field(default_factory=dict)
     mismatch_alive_not_read: int = 0
     mismatch_dead_but_read: int = 0
@@ -140,6 +141,8 @@ class Snapshot:
             current = {kind: getattr(usage, kind) for kind in TOKEN_KINDS}
             for key, value in current.items():
                 lg.tokens[key] = lg.tokens.get(key, 0) + value
+                if is_long(usage.input):
+                    lg.tokens_long[key] = lg.tokens_long.get(key, 0) + value
             lg.last_request = current
 
         return self.update_ledger(change)
@@ -153,49 +156,82 @@ def snapshot_id(prefix: bytes, model: str) -> str:
 
 
 def build(cdir: Path, files: dict[str, str], model: str, ttl: str, now: float) -> Snapshot:
-    """Render and store a snapshot; identical content, model and instructions give the same snapshot."""
+    """Render and store a snapshot; identical content, model and instructions give the same snapshot.
+
+    Publication and cleanup hold the corpus lock, so cleanup never removes a snapshot that a build just returned.
+    """
     prefix, ranges = render_prefix(files)
     sid = snapshot_id(prefix, model)
     target = cdir / sid
-    if (target / "ledger.json").is_file():
-        return Snapshot(target)
     cdir.mkdir(parents=True, exist_ok=True)
-    tmp = Path(tempfile.mkdtemp(prefix=".build-", dir=cdir))
-    manifest = {
-        "model": model,
-        "files": {p: {"sha256": hashlib.sha256(files[p].encode()).hexdigest(), "range": ranges[p]} for p in ranges},
-    }
-    (tmp / "prefix.txt").write_bytes(prefix)
-    _write_json(tmp / "manifest.json", manifest)
-    _write_json(tmp / "ledger.json", asdict(Ledger(created=now, ttl=ttl, prefix_bytes=len(prefix), last_used=now)))
-    try:
+    with file_lock(cdir / ".corpus.lock"):
+        if (target / "ledger.json").is_file():
+            snap = Snapshot(target)
+            _touch(snap, now)
+            return snap
+        tmp = Path(tempfile.mkdtemp(prefix=".build-", dir=cdir))
+        manifest = {
+            "model": model,
+            "files": {p: {"sha256": hash_text(files[p]), "range": ranges[p]} for p in ranges},
+        }
+        (tmp / "prefix.txt").write_bytes(prefix)
+        _write_json(tmp / "manifest.json", manifest)
+        ledger = Ledger(created=now, ttl=ttl, prefix_bytes=len(prefix), last_used=now)
+        _write_json(tmp / "ledger.json", asdict(ledger))
         os.rename(tmp, target)
-    except OSError:  # another process stored the same snapshot first
-        shutil.rmtree(tmp, ignore_errors=True)
     return Snapshot(target)
 
 
-def snapshots(cdir: Path) -> list[Snapshot]:
+def _touch(snap: Snapshot, now: float) -> None:
+    snap.update_ledger(lambda lg: setattr(lg, "last_used", max(lg.last_used or 0, now)))
+
+
+def claim(snap: Snapshot, now: float) -> bool:
+    """Mark a chosen snapshot as used so cleanup keeps it; False when cleanup removed it already."""
+    with file_lock(snap.path.parent / ".corpus.lock"):
+        if not (snap.path / "ledger.json").is_file():
+            return False
+        _touch(snap, now)
+        return True
+
+
+def snapshots_with_ledgers(cdir: Path) -> list[tuple[Snapshot, Ledger]]:
+    """Every published snapshot with its ledger; one that cleanup removes meanwhile is left out."""
     if not cdir.is_dir():
         return []
     out = []
     for p in sorted(cdir.iterdir()):
-        if p.is_dir() and not p.name.startswith(".") and (p / "ledger.json").is_file():
-            out.append(Snapshot(p))
+        if p.name.startswith("."):
+            continue
+        try:
+            snap = Snapshot(p)
+            out.append((snap, snap.ledger()))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
     return out
 
 
-def cleanup(cdir: Path, now: float, keep: str | None = None) -> None:
-    """Remove snapshot directories unused for 7 days (and stale half-built ones)."""
+def snapshots(cdir: Path) -> list[Snapshot]:
+    return [snap for snap, _ in snapshots_with_ledgers(cdir)]
+
+
+def cleanup(cdir: Path, now: float) -> None:
+    """Remove snapshot directories unused for 7 days, and half-built ones older than an hour."""
     if not cdir.is_dir():
         return
-    for p in cdir.iterdir():
-        if p.name.startswith(".build-") and time.time() - p.stat().st_mtime > 3600:  # mtime is wall-clock time
-            shutil.rmtree(p, ignore_errors=True)
-    for snap in snapshots(cdir):
-        lg = snap.ledger()
-        if snap.id != keep and now - (lg.last_used or lg.created) > UNUSED_SNAPSHOT_SECONDS:
-            shutil.rmtree(snap.path, ignore_errors=True)
+    with file_lock(cdir / ".corpus.lock"):
+        for p in cdir.iterdir():
+            if not p.name.startswith(".build-"):
+                continue
+            try:
+                stale = time.time() - p.stat().st_mtime > 3600  # mtime is wall-clock time
+            except FileNotFoundError:
+                continue
+            if stale:
+                shutil.rmtree(p, ignore_errors=True)
+        for snap, lg in snapshots_with_ledgers(cdir):
+            if now - (lg.last_used or lg.created) > UNUSED_SNAPSHOT_SECONDS:
+                shutil.rmtree(snap.path, ignore_errors=True)
 
 
 def hash_text(text: str) -> str:

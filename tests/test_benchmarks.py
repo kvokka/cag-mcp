@@ -411,6 +411,30 @@ def test_an_accepted_abstention_rescores_every_system(tmp_path: Path):
     assert correction["system"] == "abstains" and "abstention" in correction["note"] and correction["reasoning"]
 
 
+def test_an_answer_accepted_after_an_abstention_keeps_the_original_sources(tmp_path: Path):
+    files = {"docs/a.md": "Intro.\nThe limit is 100.\nSee also: limits.\n"}
+    line = {"path": "docs/a.md", "verified": True}
+    answers = {
+        "abstains": {"answer": "Not documented.", "answered": False, "citations": []},
+        "elsewhere": {"answer": "100.", "answered": True, "citations": [line | {"quote": "See also", "start": 3}]},
+        "right": {"answer": "100.", "answered": True, "citations": [line | {"quote": "100", "start": 2}]},
+    }
+    for a in answers.values():
+        for c in a["citations"]:
+            c["end"] = c["start"]
+
+    def claude(args, cwd, prompt):  # a lenient judge: it accepts the abstention and the other answer alike
+        return bench._envelope({"correct": True, "reasoning": "acceptable"})
+
+    q = {"id": "q", "type": "direct", "question": "Limit?", "expected": [{"path": "docs/a.md", "anchor": "100."}]}
+    rows = bench.run_questions(StubSystems(files, answers, tmp_path), list(answers), [q], tmp_path, claude)
+    by = {r["system"]: r for r in rows}
+    assert "judge" not in by["right"] and by["right"]["original"]["line_overlap"]
+    assert by["right"]["adjudicated"]["line_overlap"]  # the golden set ends answerable, its source still counts
+    assert by["elsewhere"]["adjudicated"]["line_overlap"] and not by["abstains"]["adjudicated"]["line_overlap"]
+    assert [c["system"] for c in bench.load_jsonl(tmp_path / "adjudication.jsonl")] == ["abstains", "elsewhere"]
+
+
 def test_a_failed_judge_is_recorded_and_changes_nothing(tmp_path: Path):
     files = {"docs/a.md": "One.\nTwo.\n"}
     cite = {"path": "docs/a.md", "quote": "Two.", "verified": True, "start": 2, "end": 2}

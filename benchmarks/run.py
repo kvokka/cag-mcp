@@ -421,7 +421,8 @@ def adjudicate(gold: dict[str, Any], result: dict[str, Any]) -> dict[str, Any] |
         gold["type"] = "answered-by-adjudication"
         change["note"] = "the golden set said unanswered; the judge accepted the answer"
     elif gold["type"] not in ("unanswered", "answered-by-adjudication") and not result.get("answered"):
-        gold["type"], gold["expected"] = "unanswered", []  # scored as an abstention question from now on
+        # scored as an abstention question from now on; the expected sources stay for an answer accepted later
+        gold["type"] = "unanswered"
         change["note"] = "the golden set expected an answer; the judge accepted the abstention"
         return change
     if added and gold["type"] != "unanswered":

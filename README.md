@@ -461,7 +461,8 @@ Every mismatch goes to a judge (`claude -p` on Opus 5.5): a row with no overlap,
 the golden set (failed rows are never judged). The judge reads the cited lines and decides whether the answer
 is right. An accepted answer updates one shared adjudicated golden set: its verified citations become expected
 sources, a question the golden set called unanswered becomes answerable, and an accepted abstention turns a question
-the golden set called answerable into an unanswered one. Every correction is logged with its
+the golden set called answerable into an unanswered one (its expected sources are kept and count again if
+the judge later accepts an answer to it). Every correction is logged with its
 reasoning in `adjudication.jsonl`; every row of every system is then scored again, so each metric is reported
 twice, against the original and the adjudicated golden set. The report gives the number of corrections, of
 mismatches judged and of judge runs that gave no verdict (a failed judge corrects nothing).

@@ -4,6 +4,7 @@ import importlib.util
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx2 as httpx
 import openai
@@ -11,7 +12,7 @@ import pytest
 from openai.types.responses import Response
 
 from cag_mcp import provider
-from cag_mcp.fake import FakeClient
+from cag_mcp.fake import FakeClient, tokens
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("cache_ttl_run", ROOT / "research/cache_ttl/run.py")
@@ -377,7 +378,9 @@ def s2(*rows) -> str:
 
 def test_extension_needs_a_control_that_missed_at_a_comparable_age():
     # The trial hit at 13 h after the 11 h read, its own control missed at 13 h: the read extended the entry.
-    assert "A read extends the entry" in s2(trial("S2", 13, FULL, FULL, MISS), trial("S2", 23, FULL, MISS, MISS))
+    assert "The read at 11 h supports extension" in s2(
+        trial("S2", 13, FULL, FULL, MISS), trial("S2", 23, FULL, MISS, MISS)
+    )
     # Without the control, or with a control read 1 h later (an entry living 13.5 h explains both): inconclusive.
     for rows in (trial("S2", 13, FULL, FULL, None), trial("S2", 13, FULL, FULL, MISS, ctl_age=14)):
         text = s2(rows)
@@ -399,7 +402,7 @@ def test_a_control_miss_counts_only_at_or_before_the_trials_hit_and_after_record
     text = s2(trial("S2", 13, FULL, FULL, MISS, ctl_age=13.2))
     assert "counts only at the trial's age" in text and "A read extends" not in text
     # A control that missed at 12.9 h, before the trial's hit at 13 h, supports it.
-    assert "A read extends the entry" in s2(trial("S2", 13, FULL, FULL, MISS, ctl_age=12.9))
+    assert "The read at 11 h supports extension" in s2(trial("S2", 13, FULL, FULL, MISS, ctl_age=12.9))
     # Without a recorded billed write in either arm, or after a replayed request, no causal verdict.
     rows = trial("S2", 13, FULL, FULL, MISS)
     for drop in ("S2-13h", "S2-ctl-13h"):
@@ -498,7 +501,8 @@ def test_a_long_read_that_hit_only_its_short_start_is_no_long_prefix_hit():
     rows = trial("S3B", 13, {"cached": 5_000, "tokens": 5_000}, FULL | long, {"cached": 5_000} | long)
     short_write = rec("S3B-ctl-13h", "write", 0, written=5_000, tokens=5_000, planned=0, prefix_key="S3B-13h")
     assert any(
-        line.startswith("B: A read extends the entry") for line in research.implications("S3", [short_write] + rows)
+        line.startswith("B: The short read at 11 h supports extension")
+        for line in research.implications("S3", [short_write] + rows)
     )
 
 
@@ -529,7 +533,7 @@ def test_an_s3_terminal_miss_a_full_ttl_after_the_short_read_does_not_contradict
     assert "B: end point 13 h: " in s3 and "only the entry that was read lived" in s3
     assert "a full minimum TTL after the read: consistent with and without extension" in s3
     assert "was gone less than the minimum TTL" not in s3
-    assert "B: A read extends the entry" in s3
+    assert "B: The short read at 11 h supports extension" in s3
 
 
 def natural_lifetime_runner(run_dir: Path, monkeypatch, lifetime_h: float, read_extends: bool):
@@ -564,16 +568,78 @@ def test_a_15h_natural_lifetime_refreshed_only_by_long_reads_is_not_attributed_t
 
 
 def test_an_independent_comparison_shows_a_read_that_extends_the_entry(tmp_path: Path, monkeypatch):
+    # Entries live 12.1 h and a read restarts the full lifetime: the trial is still whole 12 h after the read.
+    r = natural_lifetime_runner(tmp_path / "reset", monkeypatch, 12.1, read_extends=True)
+    assert r.run({"S2"}) == 0
+    text = section((tmp_path / "reset" / "REPORT.md").read_text(), "S2")
+    assert "the control without the read at 11 h was [no read, write] at 13 h" in text
+    assert "12 h after the read, within 0.25 h of a full minimum TTL after it." in text
+    assert "A read extends the entry" in text and "which `cache_read_extends_ttl = true` predicts" in text
+    # A full refresh to exactly 12 h: the 23 h read finds the entry just gone, so only the 13 h contrast counts.
     r = natural_lifetime_runner(tmp_path / "ext", monkeypatch, 12, read_extends=True)
     assert r.run({"S2"}) == 0
     text = section((tmp_path / "ext" / "REPORT.md").read_text(), "S2")
-    assert "the control without the read at 11 h was [no read, write] at 13 h" in text
-    assert "A read extends the entry" in text
+    assert "only the entry that was read lived, 2 h after the read: this bounds the extension from below" in text
+    assert "The read at 11 h supports extension" in text and "keep `cache_read_extends_ttl = false`" in text
+    assert "= true` predicts" not in text and "A read extends the entry" not in text
     # The same schedule against entries that a read does not refresh.
     r = natural_lifetime_runner(tmp_path / "plain", monkeypatch, 12, read_extends=False)
     assert r.run({"S2"}) == 0
     text = section((tmp_path / "plain" / "REPORT.md").read_text(), "S2")
-    assert "did not keep the entry past the minimum TTL" in text and "A read extends" not in text
+    assert "did not restart a full TTL" in text and "supports extension" not in text
+
+
+def shaped_runner(run_dir: Path, lifetime_h, refresh_h: float | None):
+    """The fake with entries that live `lifetime_h(probe)` hours from their write and that a read keeps alive until
+    `refresh_h` hours after it (never shortened; None: a read refreshes nothing)."""
+    clock = research.VirtualClock(START)
+    fake = FakeClient(clock=clock, answer=lambda request: {"answer": "OK"}, read_extends_12h=True)
+    create = fake._create
+
+    def shaped(**req):
+        now, before = clock(), dict(fake.cache)
+        out = create(**req)
+        probe = req["prompt_cache_key"]
+        for key, (exp, ttl) in fake.cache.items():
+            old = before.get(key)
+            if key[1] != probe or old == (exp, ttl):  # another probe's entry, or untouched
+                continue
+            if old is None or old[0] <= now:  # written by this request
+                fake.cache[key] = (now + lifetime_h(probe) * research.H, ttl)
+            elif exp != old[0]:  # a live entry this request read
+                keep = old[0] if refresh_h is None else max(old[0], now + refresh_h * research.H)
+                fake.cache[key] = (keep, ttl)
+        return out
+
+    fake.responses = SimpleNamespace(create=shaped)
+    return research.Runner(run_dir, fake, "gpt-6-luna", 10.0, clock, clock.sleep, dry_run=True)
+
+
+def test_extension_claims_stay_within_what_the_end_points_measured(tmp_path: Path):
+    # Variable retention, no refresh: the trials' entries happen to live 14 h, the controls' 12 h.
+    r = shaped_runner(tmp_path / "var", lambda key: 12 if "-ctl-" in key else 14, None)
+    assert r.run({"S2", "S3"}) == 0
+    report = (tmp_path / "var" / "REPORT.md").read_text()
+    for sid, what in (("S2", "The read at 11 h"), ("S3", "B: The short read at 11 h")):
+        text = section(report, sid)
+        assert f"{what} supports extension" in text and "keep `cache_read_extends_ttl = false`" in text
+        assert "cannot exclude entries that simply live different lengths" in text
+        assert "= true` predicts" not in text and "keep the cache alive" not in text
+    # Uniform 12 h entries that a read keeps only 3 h: the 13 h contrast bounds the extension, the 23 h trial misses.
+    r = shaped_runner(tmp_path / "short", lambda key: 12, 3)
+    assert r.run({"S2"}) == 0
+    text = section((tmp_path / "short" / "REPORT.md").read_text(), "S2")
+    assert "only the entry that was read lived, 2 h after the read: this bounds the extension from below" in text
+    assert "The read at 11 h supports extension" in text and "= true` predicts" not in text
+    # A read keeps the entry only 1.5 h: it lives until 12.5 h, past the minimum, and is gone by the 13 h read.
+    r = shaped_runner(tmp_path / "shorter", lambda key: 12, 1.5)
+    assert r.run({"S2"}) == 0
+    text = section((tmp_path / "shorter" / "REPORT.md").read_text(), "S2")
+    assert (
+        "the entry was gone 2 h after the read, less than the minimum TTL: the read did not restart a full TTL" in text
+    )
+    assert "The read at 11 h did not restart a full TTL" in text and "past the minimum TTL:" not in text
+    assert "supports extension" not in text
 
 
 def test_a_13_1h_lifetime_with_a_control_read_later_than_the_trial_is_no_extension(tmp_path: Path, monkeypatch):
@@ -1025,7 +1091,7 @@ def test_a_short_read_delayed_past_the_long_entrys_minimum_cannot_show_that_it_i
     assert any("Extension is inconclusive" in x for x in lines)
     # the timely positive control: the same outcomes after a short read at 11 h show the long entry gone
     timely = research.implications("S3", trial("S3B", 13, short_hit, MISS | long, MISS | long))
-    assert any("the entry was gone less than the minimum TTL" in x for x in timely)
+    assert any("h after the read, less than the minimum TTL: the read did not restart" in x for x in timely)
     assert any("keep `cache_read_extends_ttl = false`" in x for x in timely)
 
 
@@ -1178,7 +1244,8 @@ def test_a_partial_read_is_never_a_whole_entry_hit():
     s6 = [rec("S6", "write", 0, written=54_990), rec("S6", "tail", 0.5, cached=1_024, written=53_966, uncached=0)]
     line = next(x for x in research.implications("S6", s6) if x.startswith("tail"))
     assert (
-        "it read only part of the prefix (cached 1,024 of the 54,990 its observed write left, written 53,966)" in line
+        "it is not shown to have read the whole prefix (cached 1,024 of the 54,990 its observed write left, "
+        "written 53,966)" in line
     )
     assert "the prefix was read" not in line
     s6[1]["usage"] |= {"cached": 54_990, "written": 0}  # the whole-prefix control
@@ -1192,8 +1259,8 @@ def test_a_partial_read_is_never_a_whole_entry_hit():
     lines = research.implications("S3", rows)
     for t in (1, 6):
         assert pair_line(lines, t).endswith(
-            "a read took part of its entry (not counted: the long read took only part of its entry (cached 30,000 of "
-            "the 50,000 its observed write left, written 25,000))."
+            "a read is not shown to have taken its whole entry (not counted: the long read is not shown to have taken "
+            "its whole entry (cached 30,000 of the 50,000 its observed write left, written 25,000))."
         )
     assert pair_line(lines, 18).endswith(": agree (both gone).")
     assert any("2 of 4 scheduled pairs" in x and "insufficient data" in x for x in lines)
@@ -1201,10 +1268,10 @@ def test_a_partial_read_is_never_a_whole_entry_hit():
     # S1 and S2: a partial read is no hit for the lifetime and no live entry for the extension.
     s1 = [rec("S1-55k-6h", "write", 0, written=55_000), rec("S1-55k-6h", "read", 6, **part)]
     text = " ".join(research.implications("S1", s1))
-    assert "reads that took only part of their entry are left out of the lifetime: S1-55k-6h at 6 h" in text
+    assert "reads not shown to have taken their whole entry are left out of the lifetime: S1-55k-6h at 6 h" in text
     assert "No read missed" not in text and "reads that hit at none" in text
     text = s2(trial("S2", 13, FULL, part, MISS))
-    assert "it read only part of the entry" in text and "A read extends" not in text
+    assert "it is not shown to have read the whole entry" in text and "A read extends" not in text
 
 
 def test_s7_a_zero_length_span_inside_another_is_no_overlap():
@@ -1223,10 +1290,57 @@ def test_s7_a_zero_length_span_inside_another_is_no_overlap():
 def test_a_partial_early_read_or_a_slow_canary_read_counts_for_nothing():
     # S2: the 11 h read took 30,000 of the 55,000 the write left and wrote nothing: no touch of the whole entry.
     text = s2(trial("S2", 13, {"cached": 30_000}, FULL, MISS))
-    assert "the read at 11 h read only part of its entry (cached 30,000 of the 55,000" in text
+    assert "the read at 11 h is not shown to have read its whole entry (cached 30,000 of the 55,000" in text
     assert "A read extends" not in text
     # S3 A: both reads went out together, but the long one returned 10 minutes later.
     rows = canary(6, {"cached": 5_000}, {"cached": 55_000})
     rows[-1]["done_ts"] = rows[-1]["actual_ts"] + 600
     line = pair_line(research.implications("S3", rows), 6)
     assert line.endswith("agree (both live) (not counted: the reads ran up to 600 s apart, more than 300 s).")
+
+
+def s4_runner(run_dir: Path, short_cached):
+    """S4 against the fake, with every short read's usage replaced: `short_cached(input, prefix_tokens)` cached
+    tokens and no write. `prefix_tokens` is the short prefix's size, measured as the provider would bill it: the
+    read's input less the tail that the probe's long write showed (its input less its cached and written tokens)."""
+    r, _ = runner(run_dir)
+    create, tails = r.client._create, {}
+
+    def shaped(**req):
+        out = create(**req)
+        u, key = out.usage, req["prompt_cache_key"]
+        d = u.input_tokens_details
+        if d.cache_write_tokens and key not in tails:
+            tails[key] = u.input_tokens - d.cached_tokens - d.cache_write_tokens
+        if "-S4" in key and tokens(req["input"][0]["content"][0]["text"]) < 10_000:  # a short read
+            d.cached_tokens = short_cached(u.input_tokens, u.input_tokens - tails[key])
+            d.cache_write_tokens = 0
+            d.cache_write_tokens_details.ttl_12h_tokens = d.cache_write_tokens_details.ttl_30m_tokens = 0
+        return out
+
+    r.client.responses = SimpleNamespace(create=shaped)
+    assert r.run({"S4"}) == 0
+    return section((run_dir / "REPORT.md").read_text(), "S4")
+
+
+def test_an_s4_short_read_needs_independent_evidence_that_it_read_its_whole_prefix(tmp_path: Path):
+    # 1,024 cached tokens and no write: without a short write, its own usage cannot show the rest of its prefix.
+    text = s4_runner(tmp_path / "part", lambda inp, prefix: 1_024)
+    for t in (1, 6):
+        line = next(x for x in text.splitlines() if x.startswith(f"- A, planned {t:g} h"))
+        assert "(not counted: the short read is not shown to have taken its whole entry (cached 1,024 of the " in line
+        assert "its prefix holds (its input of" in line
+    assert "stand in" not in text and "A: 0 of 4 scheduled pairs are complete and valid" in text
+    verdict = next(x for x in text.splitlines() if x.startswith("- B: end point 13 h"))
+    assert "the short read at 11 h is not shown to have read its whole entry (cached 1,024 of the" in verdict
+    assert "did not restart" not in text and "supports extension" not in text
+    assert "Extension is inconclusive" in text
+    # the whole-hit control: the short read takes its whole prefix and the pairs at 1 h and 6 h agree
+    text = s4_runner(tmp_path / "whole", lambda inp, prefix: prefix)
+    for t in (1, 6):
+        line = next(x for x in text.splitlines() if x.startswith(f"- A, planned {t:g} h"))
+        assert line.endswith("agree (both live).")
+    # the zero-cache control: the short read missed, the long one hit
+    text = s4_runner(tmp_path / "miss", lambda inp, prefix: 0)
+    line = next(x for x in text.splitlines() if x.startswith("- A, planned 1 h"))
+    assert line.endswith("disagree.")

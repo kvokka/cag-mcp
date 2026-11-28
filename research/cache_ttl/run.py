@@ -593,21 +593,45 @@ def _last_write(r: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]
     return writes[-1]["usage"] if writes else None
 
 
+def _coverage(r: dict[str, Any], rows: list[dict[str, Any]]) -> tuple[int | None, str]:
+    """The tokens up to `r`'s breakpoint that a whole-entry read takes, and where that number comes from; None when
+    nothing observed independently of `r`'s own cached tokens establishes it.
+
+    In order: what the latest earlier observed write of its probe and prefix in `rows` left in the cache (that
+    request's cached plus written tokens); its own cached plus written tokens when it wrote some (a request writes
+    what it does not read up to its breakpoint); else, for a prefix never written on its own (an S4 short read), its
+    input less the tail that an earlier observed write of the probe with the same tail measured (that write's input
+    less its cached and written tokens). A read that wrote nothing gives no measure of its own prefix.
+    """
+    u = r["usage"]
+    if (w := _last_write(r, rows)) is not None:
+        return w["cached"] + w["written"], "its observed write left"
+    if u["written"]:
+        return u["cached"] + u["written"], "it read or wrote up to its breakpoint"
+    same_tail = [
+        x["usage"]
+        for x in _before(r, rows)
+        if x["usage"]["written"] and (x["action"] == "tail") == (r["action"] == "tail") and "input" in x["usage"]
+    ]
+    if same_tail and "input" in u:
+        tail = same_tail[-1]["input"] - same_tail[-1]["cached"] - same_tail[-1]["written"]
+        return u["input"] - tail, f"its prefix holds (its input of {u['input']:,} less a tail of {tail:,} tokens)"
+    return None, ""
+
+
 def _state(r: dict[str, Any], rows: list[dict[str, Any]]) -> str:
     """What the successful read `r` shows about its own entry: `full`, `none` or `partial`.
 
-    `full`: it read at least the tokens that the latest earlier observed write of its probe and prefix in `rows` left
-    in the cache (that request's cached plus written tokens); without such a write, its own cached plus written tokens
-    stand for its prefix up to its breakpoint (a request writes what it does not read), as for an S4 short read.
-    `none`: its entry was not read: no cached tokens, or exactly what an earlier observed request of a shorter prefix
-    of the probe left (the 5k start of an S3 long read). `partial`: anything else, which shows neither a live nor a
+    `full`: it read at least its prefix's coverage (`_coverage`). `none`: its entry was not read: no cached tokens,
+    or exactly what an earlier observed request of a shorter prefix of the probe left (the 5k start of an S3 long
+    read). `partial`: anything else, also a read whose coverage nothing establishes: it shows neither a live nor a
     gone entry. Any cached tokens, or most of the input, do not show that the whole entry was read.
     """
     u = r["usage"]
     if not u["cached"]:
         return "none"
-    w = _last_write(r, rows) or u
-    if u["cached"] >= w["cached"] + w["written"]:
+    cover, _ = _coverage(r, rows)
+    if cover is not None and u["cached"] >= cover:
         return "full"
     starts = {
         x["usage"]["cached"] + x["usage"]["written"]
@@ -619,11 +643,14 @@ def _state(r: dict[str, Any], rows: list[dict[str, Any]]) -> str:
 
 def _cover(r: dict[str, Any], rows: list[dict[str, Any]]) -> str:
     """The raw usage behind `_state`, for a line of the report."""
-    u, w = r["usage"], _last_write(r, rows)
-    if w is None:
-        return f"cached {u['cached']:,}, written {u['written']:,}, no observed write of its prefix"
-    left = w["cached"] + w["written"]
-    return f"cached {u['cached']:,} of the {left:,} its observed write left, written {u['written']:,}"
+    u = r["usage"]
+    cover, source = _coverage(r, rows)
+    if cover is None:
+        return (
+            f"cached {u['cached']:,}, written {u['written']:,}; no observed write of the probe measures its prefix, so "
+            "whether it read the whole entry is unknown"
+        )
+    return f"cached {u['cached']:,} of the {cover:,} {source}, written {u['written']:,}"
 
 
 def _mark_lost(records: list[dict[str, Any]]) -> None:
@@ -686,7 +713,7 @@ def _lifetime(reads: list[dict[str, Any]], ttl: str, label: str, rows: list[dict
         )
     if partial:
         out.append(
-            f"{label}: reads that took only part of their entry are left out of the lifetime: "
+            f"{label}: reads not shown to have taken their whole entry are left out of the lifetime: "
             + "; ".join(f"{r['probe']} at {_h(r)} ({_cover(r, rows)})" for r in partial)
             + "."
         )
@@ -765,7 +792,10 @@ def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tup
     if e["usage"]["written"] and e["prefix_key"] == t["prefix_key"]:
         return "unknown", f"{at}: the {what} wrote the entry again; the terminal read does not see the original write."
     if _state(e, trial) == "partial":
-        return "unknown", f"{at}: the {what} read only part of its entry ({_cover(e, trial)}): cannot tell."
+        return (
+            "unknown",
+            f"{at}: the {what} is not shown to have read its whole entry ({_cover(e, trial)}): cannot tell.",
+        )
     seen = f"after the {what} [{_hit(e)}] the terminal read at {_h(t)} was [{_hit(t)}]"
     # Every age and interval below is the range the call boundaries allow; an inference must hold across all of it.
     state, (t_lo, t_hi) = _state(t, trial), _ages(t)
@@ -781,8 +811,8 @@ def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tup
         )
     if state == "partial":
         return "unknown", (
-            f"{at}: {seen} ({_cover(t, trial)}): it read only part of the entry, which shows neither a live nor a "
-            "gone entry: cannot tell."
+            f"{at}: {seen} ({_cover(t, trial)}): it is not shown to have read the whole entry, which shows neither a "
+            "live nor a gone entry: cannot tell."
         )
     if t_hi < ttl:
         return "unknown", f"{at}: {seen}, within the minimum TTL."
@@ -790,8 +820,11 @@ def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tup
         return "unknown", f"{at}: {seen}, at an age that may lie within the minimum TTL."
     if state == "none":
         # between the two dispatches: in S3 the ages of e and t count from different writes
-        if _between(e, t)[1] < ttl:
-            return "gone", f"{at}: {seen}: the entry was gone less than the minimum TTL after the read."
+        if (after := _between(e, t))[1] < ttl:
+            return "gone", (
+                f"{at}: {seen}: the entry was gone {_range_h(*after)} h after the read, less than the minimum TTL: "
+                "the read did not restart a full TTL (the entry may still have outlived its original write)."
+            )
         return "unknown", f"{at}: {seen}, a full minimum TTL after the read: consistent with and without extension."
     if not ctl:
         return "unknown", f"{at}: {seen}; its control read failed or did not run."
@@ -803,7 +836,7 @@ def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tup
     gap = (t_lo - c_hi, t_hi - c_lo)  # how much older the trial's hit was than the control
     c_state = _state(c, control)
     if c_state == "partial":
-        return "unknown", f"{at}: {seen} ({_cover(c, control)}): the control read only part of its entry."
+        return "unknown", f"{at}: {seen} ({_cover(c, control)}): the control is not shown to have read its whole entry."
     if c_state == "full":
         if not -COMPARABLE_H <= gap[0] <= gap[1] <= COMPARABLE_H:
             return "unknown", f"{at}: {seen}: possibly more than {COMPARABLE_H:g} h apart, not comparable."
@@ -813,26 +846,44 @@ def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tup
             f"{at}: {seen}: a control miss counts only at the trial's age or up to {COMPARABLE_H:g} h before it, "
             "across the call boundaries of both writes and both reads."
         )
-    return "extends", f"{at}: {seen}: only the entry that was read lived."
+    after = _between(e, t)  # how long after the read the trial's entry was still whole
+    line = f"{at}: {seen}: only the entry that was read lived, {_range_h(*after)} h after the read"
+    if after[0] >= ttl - COMPARABLE_H:  # a hit about a full minimum after the read: the read restarted a full TTL
+        return "reset", line + f", within {COMPARABLE_H:g} h of a full minimum TTL after it."
+    return "extends", line + ": this bounds the extension from below, not a full TTL."
 
 
 def _extension(what: str, trials: dict[int, tuple[list[dict], list[dict]]]) -> list[str]:
     """Whether the early read (planned at 11 h) kept an entry alive past the minimum TTL, from independent trials.
 
-    Extension is stated only when, at some end point, the trial's terminal read hit its whole entry past the minimum
+    Extension is supported only when, at some end point, the trial's terminal read hit its whole entry past the minimum
     TTL while its control, read at a comparable actual age, did not, and no end point contradicts it: an entry that
-    simply lives longer than the minimum would make the control hit too.
+    simply lives longer than the minimum would make the control hit too. Each such contrast bounds the extension from
+    below by how long after the read the entry was still whole; `cache_read_extends_ttl = true` (a read restarts the
+    full TTL) is named only when a trial hit within COMPARABLE_H of a full minimum TTL after the read. A trial miss
+    less than the minimum after the read bounds survival at that end point and rules out a full restart.
     """
     verdicts = [_verdict(what, end, *trials[end]) for end in EXTENSION_ENDS]
     kinds = {k for k, _ in verdicts}
-    if "extends" in kinds and not kinds & {"same", "gone"}:
+    caveat = "one trial per end point cannot exclude entries that simply live different lengths"
+    if "reset" in kinds and not kinds & {"same", "gone"}:
         summary = (
             f"A read extends the entry: after the {what} it outlived a control of the same writes at a comparable age, "
-            "so `cache_read_extends_ttl = true` predicts it and regular questions keep the cache alive without warm-up."
+            "and was still whole about a full minimum TTL after the read, which `cache_read_extends_ttl = true` "
+            f"predicts ({caveat})."
         )
-    elif "gone" in kinds and "extends" not in kinds:
-        summary = f"The {what} did not keep the entry past the minimum TTL: keep `cache_read_extends_ttl = false`."
-    elif "same" in kinds and "extends" not in kinds:
+    elif "extends" in kinds and not kinds & {"same", "gone"}:
+        summary = (
+            f"The {what} supports extension: after it the entry outlived a control of the same writes at a comparable "
+            "age, but no trial shows it whole a full minimum TTL after the read, so a full restart is not established: "
+            f"keep `cache_read_extends_ttl = false` ({caveat})."
+        )
+    elif "gone" in kinds and not kinds & {"extends", "reset"}:
+        summary = (
+            f"The {what} did not restart a full TTL: a trial entry was gone less than the minimum TTL after the read, "
+            "so keep `cache_read_extends_ttl = false`."
+        )
+    elif "same" in kinds and not kinds & {"extends", "reset"}:
         summary = f"A control without the {what} lived as long: this does not show that a read extends the entry."
     else:
         summary = (
@@ -869,7 +920,7 @@ def _arms(records: list[dict[str, Any]], sid: str) -> list[str]:
         s_state, l_state = _state(s, rows), _state(lg, rows)  # the long entry lives only if all of it was read
         same = s_state == l_state
         partial = [
-            f"the {k} read took only part of its entry ({_cover(r, rows)})"
+            f"the {k} read is not shown to have taken its whole entry ({_cover(r, rows)})"
             for k, r, st in (("short", s, s_state), ("long", lg, l_state))
             if st == "partial"
         ]
@@ -895,7 +946,7 @@ def _arms(records: list[dict[str, Any]], sid: str) -> list[str]:
             f"{s['usage']['input']:,}], long [{_hit(lg)}, cached {lg['usage']['cached']:,} of "
             f"{lg['usage']['input']:,}]: "
             + (
-                "a read took part of its entry"
+                "a read is not shown to have taken its whole entry"
                 if partial
                 else f"agree (both {'live' if l_state == 'full' else 'gone'})"
                 if same
@@ -964,8 +1015,8 @@ def _live_prewarm(rows: list[dict[str, Any]]) -> list[str]:
             out.append(f"{head}, {since}: it read the whole entry and wrote {u['written']:,} more tokens.")
         elif state == "partial":
             out.append(
-                f"{head}, {since}: it read only part of the entry ({_cover(pw, probe)}), so this says nothing about "
-                "a prewarm on a whole live entry."
+                f"{head}, {since}: it is not shown to have read the whole entry ({_cover(pw, probe)}), so this says "
+                "nothing about a prewarm on a whole live entry."
             )
         elif u["written"] and hi >= ttl:
             past = "past" if lo >= ttl else "possibly past"
@@ -984,7 +1035,7 @@ def _prewarm(records: list[dict[str, Any]]) -> list[str]:
     """Each S5 prewarm read against the S1 55k read of the same planned delay (live jitter keeps the pair), judged
     on both actual ages, each the range the call boundaries allow: a hit of the whole entry and a miss differ only
     when the entry that hit was at least as old as the one that missed across those ranges; otherwise one shared
-    lifetime between the two ages explains both. A read that took only part of its entry is not counted."""
+    lifetime between the two ages explains both. A read not shown to have taken its whole entry is not counted."""
     out, kinds = [], []
     for d in PREWARM_DELAYS:
         pw = _rows(records, probe=f"S5-prewarm-{d:g}h", action="read")
@@ -1008,7 +1059,7 @@ def _prewarm(records: list[dict[str, Any]]) -> list[str]:
                 "unusable",
                 line
                 + (
-                    " (not counted: a read took only part of its entry: "
+                    " (not counted: a read is not shown to have taken its whole entry: "
                     + "; ".join(f"{r['probe']} {_cover(r, records)}" for r in partial)
                     + ")."
                 ),
@@ -1099,8 +1150,8 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
                     else "no earlier write of the prefix was observed, so this cannot show whether a tail bills the "
                     "prefix again."
                     if ages is None
-                    else f"it read only part of the prefix ({_cover(r, rows)}), so this cannot show whether a tail "
-                    "bills the prefix again."
+                    else f"it is not shown to have read the whole prefix ({_cover(r, rows)}), so this cannot show "
+                    "whether a tail bills the prefix again."
                     if state == "partial"
                     else "the prefix was not billed again as a write and the tail was billed as ordinary input."
                     if state == "full" and not u["written"]

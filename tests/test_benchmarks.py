@@ -145,11 +145,16 @@ def test_a_failed_level_0_or_a_drifting_row_is_not_a_measured_overlay():
         {"level": 10} | ok | {"snapshot": "s2"},
         {"level": 25} | ok | {"overlay_bytes": 0},
         {"level": 50} | ok | {"tokens": tokens | {"cached": 0, "written": 2000}},
+        {"level": 50} | ok | {"tokens": tokens | {"cached": 1024, "written": 976}},  # only part of the base
     ]
     assert bench.check_overlay(rows) == []
-    assert [r["overlay_measured"] for r in rows[1:]] == [True, False, False, False]
+    assert [r["overlay_measured"] for r in rows[1:]] == [True, False, False, False, False]
     assert "another snapshot" in rows[2]["not_measured"] and "no overlay" in rows[3]["not_measured"]
     assert "nothing was read" in rows[4]["not_measured"]
+    assert (
+        rows[5]["not_measured"]
+        == "only part of the cached base was read (1,024 of the 2,000 prefix tokens level 0 wrote or read)"
+    )
 
 
 def test_overlay_run_makes_no_warm_up_call(tmp_path: Path):

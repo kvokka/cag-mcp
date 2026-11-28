@@ -332,7 +332,7 @@ B asks the short prefix at 11 h and the long one at 13 h or 23 h. Arm A counts t
 both reads read their whole entry, or neither did (see "whole entry" below); each line shows both cached and input
 token counts. A pair counts only when both reads
 succeeded, every original write of the probe was recorded as billed (in S4 the long one), no request of the probe
-was sent again after an interrupted attempt, neither read took only part of its entry, and the two reads ran at most
+was sent again after an interrupted attempt, neither read fell short of a whole-entry read without being a miss, and the two reads ran at most
 300 s apart, measured as the widest distance their unrounded dispatch and return times allow (a pause, a budget stop
 or a slow request can part them); each line shows both actual read
 times, and a pair that fails this keeps its line, marked "not counted". Each agreeing pair says whether the long
@@ -369,12 +369,16 @@ across the whole range; it rounds only for display, where the age shows as `a to
 that spans the minimum counts neither as within it nor past it, and a miss that may lie within the minimum is
 reported as such, not as an early death.
 
-A read counts as having read its whole entry only when its cached tokens reach what the latest earlier observed write
-of its probe and prefix left in the cache (that request's cached plus written tokens); without such a write (an S4
-short read), its own cached plus written tokens stand for its prefix, since a request writes what it does not read. A
-read whose entry was not read has no cached tokens, or exactly what an earlier request of a shorter prefix of the
-probe left (the 5k start of an S3 long read). Any other read took only part of its entry: some cached tokens, or most
-of the input, are no evidence that the whole entry was read. Such a read keeps its raw usage in the table and its
+A read counts as having read its whole entry only when its cached tokens reach the coverage of its prefix, measured
+independently of its own cached tokens: what the latest earlier observed write of its probe and prefix left in the
+cache (that request's cached plus written tokens); without such a write, its own cached plus written tokens when it
+wrote some (a request writes what it does not read up to its breakpoint); and for a read that wrote nothing (an S4
+short read, whose prefix is never written on its own), its input less the tail that an earlier observed write of the
+same probe and tail measured (that write's input less its cached and written tokens). A read that wrote nothing and
+has no such write has no measured coverage and is not counted as a whole-entry read. A read whose entry was not read
+has no cached tokens, or exactly what an earlier request of a shorter prefix of the probe left (the 5k start of an S3
+long read). Any other read is "not shown to have read its whole entry": some cached tokens, or most of the input, are
+no evidence that the whole entry was read. Such a read keeps its raw usage in the table and its
 line, shows neither a live nor a gone entry, and is left out of the lifetime, the canary, the extension (also as the
 early read), the prewarm comparison and the S6 billing statement, with the tokens it read against what the write
 left. A row whose step was sent again after an interrupted attempt is marked "replayed" in the table. The age of
@@ -406,10 +410,16 @@ of the tested prefix, no request of either arm was sent again after an interrupt
 read or rewritten an entry), the trial's read at 11 h read its whole entry (without writing the entry again), its terminal read
 read its whole entry at an age range entirely past the minimum TTL, and its control's terminal read missed at an
 actual age at or up to 0.25 h before the trial's hit across both age ranges (a control that missed later fits one
-natural lifetime between the two ages); and no end point contradicts it.
+natural lifetime between the two ages); and no end point contradicts it. Such a contrast "supports extension" and
+bounds it from below by how long after the read at 11 h the trial's entry was still whole (the 13 h end point shows
+2 h, not a full TTL); one trial per end point cannot exclude entries that simply live different lengths, and the
+report says so. It names `cache_read_extends_ttl = true` (the ledger's model: a read restarts the full TTL) only
+when a trial hit within 0.25 h of a full minimum TTL after the read (the 23 h end point); otherwise it says to keep
+`false`, and it makes no claim that regular questions keep the cache alive without warm-up.
 A control that lived as long, within 0.25 h, gives "does not show"; a trial whose terminal read missed less than
 one minimum TTL after the read at 11 h (measured between the two reads' call boundaries, since in S3 the short and
-the long entry are written one after the other) gives "did not keep the entry", except in S3 and S4 when the short
+the long entry are written one after the other) gives "did not restart a full TTL" with the time after the read the
+entry was gone by (it may still have outlived its original write), except in S3 and S4 when the short
 read may have run a full minimum TTL or more after the long entry's observed write: then the long entry may already have been
 gone when the short one was touched, and the end point names the delayed read and stays inconclusive; anything else (a missing write, a replayed
 request, a missing or failed control, ages too far apart, a miss a full TTL after the read) is reported as observed
@@ -537,7 +547,8 @@ stops with the edit's id. All levels are checked before the first request. There
 warm-up call: the snapshot and cache written by the measured questions (or by level 0's own questions) are the base,
 and every later level should answer from that snapshot with the edits in the overlay. The harness checks it: level 0
 must succeed on one snapshot that wrote or read the provider cache, and a later row counts as measured only when it
-answered from that snapshot, sent an overlay and read the cache (a response without usage proves neither). The report gives the count per level, computes
+answered from that snapshot, sent an overlay and read the whole cached base, at least the prefix tokens level 0
+wrote or read (a read of part of the prefix is no answer from the base; a response without usage proves neither). The report gives the count per level, computes
 an edited level's file hit, lines overlap and verified citations from its measured rows only (`n/a` when there are
 none; `overlay.jsonl` keeps every row) and says plainly when the run could not measure cached overlays, for example when level 0 failed or the corpus is below the
 provider's cache minimum.

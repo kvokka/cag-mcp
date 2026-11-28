@@ -723,7 +723,8 @@ def check_overlay(rows: list[dict]) -> list[str]:
     """Why the run cannot measure cached overlays, if it cannot; marks each later row `overlay_measured`.
 
     A later row measures an overlay only when level 0 succeeded on one snapshot that the provider cache holds, and
-    the row answered from that snapshot, sent an overlay and read the cache.
+    the row answered from that snapshot, sent an overlay and read the whole cached base: at least the prefix tokens
+    that level 0 wrote or read (cached plus written). A read of only part of the prefix is no answer from the base.
     """
     level0 = [r for r in rows if r["level"] == 0]
     ok0 = [r for r in level0 if "error" not in r]
@@ -739,6 +740,7 @@ def check_overlay(rows: list[dict]) -> list[str]:
             "level 0 neither wrote nor read the provider cache (is the corpus below the provider's cache minimum?)"
         )
     base = None if problems or not ok0 else ok0[0]["snapshot"]
+    cover = max((r["tokens"]["cached"] + r["tokens"]["written"] for r in ok0), default=0) if base else 0
     for r in rows:
         if r["level"] == 0:
             continue
@@ -756,6 +758,11 @@ def check_overlay(rows: list[dict]) -> list[str]:
                 why.append("the response carried no usage, so its cache read is unknown")
             elif not r["tokens"]["cached"]:
                 why.append("nothing was read from the provider cache")
+            elif r["tokens"]["cached"] < cover:
+                why.append(
+                    f"only part of the cached base was read ({r['tokens']['cached']:,} of the {cover:,} prefix tokens "
+                    "level 0 wrote or read)"
+                )
         r["overlay_measured"] = not why
         r.pop("not_measured", None)
         if why:
@@ -852,8 +859,8 @@ def write_report(out: Path, corpus: Path, rows: list, overlay: list, systems: li
         "embeddings of a naive-baseline row. Dollars and token counts are read and summed separately: `known "
         "subtotal` in the cost column when some row's dollar amount is unknown (a failed request, a response without "
         "usage, a model or reply without a price), `tokens only` when no row has one; the token-counts column says "
-        "`known subtotal` when some row's usage is unknown. The naive baseline's cost includes its embeddings: the index is embedded once, within "
-        "its first question, and counted there even when that question fails.\n\n"
+        "`known subtotal` when some row's usage is unknown. The naive baseline's cost includes its embeddings: the "
+        "index is embedded once, within its first question, and counted there even when that question fails.\n\n"
     )
     text += "| system | questions | errors | file hit (orig / adj) | lines overlap (orig / adj) | median s | "
     text += "uncached | cached | written | output | embedding | token counts | cost $ |\n"

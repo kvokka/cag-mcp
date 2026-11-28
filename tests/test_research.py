@@ -661,7 +661,7 @@ def test_a_replayed_terminal_read_that_hits_the_lost_attempts_write_is_no_extens
     assert "S2-13h" in text  # the row is kept in the table
     assert "sent again after an interrupted attempt" in text and "A read extends" not in text
     # its listed age counts from the observed write and says so
-    assert "read at 13 h from the observed write (replayed: the lost attempt may have written later)" in text
+    assert "read at 13 h from the last observed write (a lost attempt may have written later)" in text
 
 
 def test_s6_without_cache_activity_reports_no_write():
@@ -701,8 +701,8 @@ def test_s7_records_each_copys_dispatch_time_and_shows_its_span(tmp_path: Path, 
     clock = r.clock
     real = research.Runner.call
 
-    def staggered(self, req, estimate):  # every copy takes 2 s of the virtual clock
-        out = real(self, req, estimate)
+    def staggered(self, req, estimate, **kw):  # every copy takes 2 s of the virtual clock
+        out = real(self, req, estimate, **kw)
         clock.now += 2
         return out
 
@@ -1003,3 +1003,115 @@ def test_an_s6_tail_that_rewrote_an_expired_prefix_is_not_billed_to_the_tail():
     within = [s6[0], rec("S6", "tail", 0.5, written=55_000, uncached=0)]
     line = next(x for x in research.implications("S6", within) if x.startswith("tail"))
     assert "billed again as a write within the documented minimum" in line
+
+
+def test_a_short_read_delayed_past_the_long_entrys_minimum_cannot_show_that_it_is_gone():
+    long, short_hit = {"prefix_key": "S3B-13h+S3B-13h+"}, {"cached": 5_000, "tokens": 5_000}
+    late = START + 12.75 * research.H  # the short read planned at 11 h went out after the long entry's minimum
+    delayed = {"actual_ts": late, "actual_utc": research._iso(late), "hours_after_write": 12.75}
+    rows = trial("S3B", 13, short_hit, MISS | long, MISS | long, early_kw=delayed)
+    lines = research.implications("S3", rows)
+    assert "B: short read at 12.75 h after the write (S3B-13h): read." in lines  # both raw outcomes stay
+    assert "B: long read at 13 h after the write (S3B-13h): no read, write." in lines
+    verdict = next(x for x in lines if x.startswith("B: end point 13 h"))
+    assert f"went out at {research._iso(late)}, 12.75 h after the tested entry's observed write" in verdict
+    assert "past the documented minimum" in verdict and verdict.endswith("cannot tell.")
+    assert not any("keep `cache_read_extends_ttl = false`" in x or "was gone" in x for x in lines)
+    assert any("Extension is inconclusive" in x for x in lines)
+    # the timely positive control: the same outcomes after a short read at 11 h show the long entry gone
+    timely = research.implications("S3", trial("S3B", 13, short_hit, MISS | long, MISS | long))
+    assert any("the entry was gone less than the minimum TTL" in x for x in timely)
+    assert any("keep `cache_read_extends_ttl = false`" in x for x in timely)
+
+
+def s5_live_row(report: str, action: str) -> str:
+    return next(x for x in section(report, "S5").splitlines() if x.startswith(f"| S5-live | {action} |"))
+
+
+def test_a_hit_only_prewarm_is_dated_from_the_write_it_read(tmp_path: Path):
+    run_dir = tmp_path / "run"
+    r, _ = runner(run_dir)
+    assert r.run({"S5"}) == 0
+    write, pw = (x for x in records(run_dir) if x["probe"] == "S5-live" and x["action"] in ("write", "prewarm"))
+    assert pw["usage"]["cached"] and not pw["usage"]["written"]
+    assert pw["write_ts"] == write["actual_ts"] and pw["hours_after_write"] == 1
+    report = (run_dir / "REPORT.md").read_text()
+    assert "| 1 | read |" in s5_live_row(report, "prewarm")
+    assert (
+        "S5-live prewarm [read], 1 h after the observed write: on a live entry it read the entry and wrote nothing."
+        in report
+    )
+
+
+def test_a_delayed_prewarm_that_found_an_expired_entry_says_nothing_about_a_live_one(tmp_path: Path, monkeypatch):
+    run_dir = tmp_path / "run"
+    r, _ = runner(run_dir)
+    request = research.Runner.request
+
+    def late_prewarm(self, run_id, step):  # the prewarm planned at 1 h goes out at 13 h, after the entry expired
+        if step["probe"] == "S5-live" and step["action"] == "prewarm":
+            r.clock.now = START + 13 * research.H
+        return request(self, run_id, step)
+
+    monkeypatch.setattr(research.Runner, "request", late_prewarm)
+    assert r.run({"S5"}) == 0
+    report = (run_dir / "REPORT.md").read_text()
+    assert "| 0 | no read, write |" in s5_live_row(report, "prewarm")  # it wrote a new entry
+    line = next(x for x in section(report, "S5").splitlines() if x.startswith("- S5-live prewarm ["))
+    assert "13 h after the observed write, past the documented 12h minimum: the entry was gone" in line
+    assert "says nothing about a prewarm on a live entry" in line and "on a live entry it read" not in line
+
+
+def test_s6_ages_after_a_lost_tail_count_from_the_last_observed_write(tmp_path: Path, monkeypatch):
+    run_dir = tmp_path / "run"
+    r, fake = runner(run_dir)
+    request, call = research.Runner.request, research.Runner.call
+
+    def late_tail(self, run_id, step):
+        if step["action"] == "tail" and self.clock() < START + 13 * research.H:
+            r.clock.now = START + 13 * research.H
+        return request(self, run_id, step)
+
+    def crash_after_first_tail(self, req, estimate, **kw):
+        out = call(self, req, estimate, **kw)
+        if len(fake.calls) == 2:
+            raise Crash
+        return out
+
+    monkeypatch.setattr(research.Runner, "request", late_tail)
+    monkeypatch.setattr(research.Runner, "call", crash_after_first_tail)
+    with pytest.raises(Crash):
+        r.run({"S6"})
+    monkeypatch.setattr(research.Runner, "call", call)
+    resumed = research.Runner(run_dir, fake, "gpt-6-luna", 10.0, r.clock, r.clock.sleep, dry_run=True)
+    assert resumed.run({"S6"}) == 0
+    text = section((run_dir / "REPORT.md").read_text(), "S6")
+    rows = [x for x in text.splitlines() if x.startswith("| S6 | tail |")]
+    assert len(rows) == 2  # the replay and the tail after it: neither age reads as exact
+    assert all("| 13 (from the last observed write; a lost attempt may have written later) |" in x for x in rows)
+    lines = [x for x in text.splitlines() if x.startswith("- tail at")]
+    assert len(lines) == 2
+    assert all(x.startswith("- tail at 13 h from the last observed write (a lost attempt") for x in lines)
+    assert "| S6 | write |" in text and "| 0 | no read, write |" in text  # the observed write keeps its exact age
+
+
+def test_s7_overlap_needs_strictly_intersecting_spans(tmp_path: Path):
+    def copies(*spans):
+        return [rec("S7", "parallel", 0, written=int(i == 0), replica=i) | sp for i, sp in enumerate(spans)]
+
+    def overlap(rows) -> str:
+        return next(x for x in research.implications("S7", rows) if "copies overlapped every other" in x)
+
+    equal = copies(*({"sent_ts": START, "done_ts": START} for _ in range(5)))
+    assert overlap(equal).startswith("0 of 5 copies overlapped every other copy in time, 0 did not overlap at least")
+    assert "for 5 it is unknown" in overlap(equal)
+    # the first copy returned exactly when the other four went out together
+    touching = copies({"sent_ts": START, "done_ts": START + 10}, *({"sent_ts": START + 10, "done_ts": START + 20},) * 4)
+    assert overlap(touching).startswith("0 of 5 copies overlapped every other copy in time, 0 did not")
+    assert "for 5 it is unknown" in overlap(touching)
+    # a serialized fake on the frozen virtual clock records the same instant for every send and return
+    run_dir = tmp_path / "run"
+    r, _ = runner(run_dir)
+    assert r.run({"S7"}) == 0
+    s7 = section((run_dir / "REPORT.md").read_text(), "S7")
+    assert "0 of 5 copies overlapped every other copy in time" in s7 and "for 5 it is unknown" in s7

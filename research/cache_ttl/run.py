@@ -378,26 +378,32 @@ class Runner:
         req["max_output_tokens"] = MAX_OUTPUT_TOKENS
         return req
 
-    def call(self, req: dict[str, Any], estimate: float) -> dict[str, Any]:
+    def call(self, req: dict[str, Any], estimate: float, timed: bool = False) -> dict[str, Any]:
         """One request (one transport attempt: the live client has no automatic retries). A failure that may have
         reached the provider, such as a timeout, and a response without usage are charged at `estimate`, the guard's
-        worst case for this copy, and recorded as errors (no cache observation); only a 4xx refusal is unbilled."""
+        worst case for this copy, and recorded as errors (no cache observation); only a 4xx refusal is unbilled.
+        `timed` adds `sent_ts` and `done_ts`, the run clock right before and after the client call."""
         started = time.monotonic()
 
         def unknown(error: str, billed: bool = True) -> dict[str, Any]:
-            out: dict[str, Any] = {"error": error, "seconds": round(time.monotonic() - started, 3)}
+            out: dict[str, Any] = {"error": error, "seconds": round(time.monotonic() - started, 3)} | span
             if billed:
                 with self._lock:
                     self.spent += estimate
                 out |= {"cost_usd": estimate, "cost_estimated": True}
             return out
 
+        sent, failure = self.clock(), None
         try:
             response = provider.create(self.client, req, self.api_key)
         except provider.ProviderError as e:
-            return unknown(str(e), not e.unbilled)
+            failure = e
         finally:
+            done = self.clock()
             self.keep_fake_cache()
+        span = {"sent_ts": sent, "done_ts": done} if timed else {}
+        if failure is not None:
+            return unknown(str(failure), not failure.unbilled)
         if getattr(response, "usage", None) is None:  # no billing data: neither its cost nor its cache effect is known
             return unknown("the response carries no usage: its cost and cache effect are unknown")
         u = provider.usage_of(response)
@@ -411,7 +417,7 @@ class Runner:
             "cost_usd": cost,
             "output_text": (getattr(response, "output_text", "") or "")[:40],
             "seconds": round(time.monotonic() - started, 3),
-        }
+        } | span
 
     def run(self, scenarios: set[str]) -> int:
         state = self.load_or_create(scenarios)
@@ -449,8 +455,7 @@ class Runner:
                 results: list[dict[str, Any]] = [{}] * step["n"]
 
                 def one(i: int, results: list = results, req: dict = req, each: float = estimate / step["n"]) -> None:
-                    sent = self.clock()  # each copy's own span: the report shows whether the copies overlapped
-                    results[i] = {"sent_ts": sent} | self.call(req, each) | {"done_ts": self.clock()}
+                    results[i] = self.call(req, each, timed=True)  # each copy's own span around its client call
 
                 threads = [threading.Thread(target=one, args=(i,)) for i in range(step["n"])]
                 for t in threads:
@@ -462,7 +467,7 @@ class Runner:
             new = []
             for i, result in enumerate(results):
                 ts = result.get("sent_ts", actual)  # a parallel copy's own dispatch time
-                write_ts = _write_time(records, step, ts)
+                write_ts = _write_time(records, step, ts, result)
                 new.append(
                     {
                         "step": step["id"],
@@ -496,14 +501,20 @@ class Runner:
         return 0
 
 
-def _write_time(records: list[dict[str, Any]], step: dict[str, Any], now: float) -> float | None:
-    """When the entry this step reads was written: now for a step that writes, else the latest earlier request of
-    the probe that billed a write of the same prefix (a read that missed writes the entry again), else of any prefix
-    of the probe (S4 never writes the short prefix on its own), else None: no write was observed (it failed, or its
+def _write_time(
+    records: list[dict[str, Any]], step: dict[str, Any], now: float, result: dict[str, Any] | None = None
+) -> float | None:
+    """When the entry this step reads was written: now for a step that writes (unless its usage shows that it
+    only read an entry and wrote nothing, like a prewarm of a live entry), else the latest earlier request of the
+    probe that billed a write of the same prefix (a read that missed writes the entry again), else of any prefix of
+    the probe (S4 never writes the short prefix on its own), else None: no write was observed (it failed, or its
     response carried no usage), so the age of what this step reads is unknown."""
     writes = [r for r in records if r["probe"] == step["probe"] and r.get("usage", {}).get("written")]
     same = [r for r in writes if r["prefix_key"] == prefix_key(step)]
-    if step["action"] in ("write", "prewarm", "parallel"):
+    usage = (result or {}).get("usage")
+    if step["action"] == "parallel" or (
+        step["action"] in ("write", "prewarm") and not (usage and usage["cached"] and not usage["written"])
+    ):
         return now
     return max(r["actual_ts"] for r in (same or writes)) if writes else None
 
@@ -533,15 +544,23 @@ def _age(r: dict[str, Any]) -> float | None:
     return None if r["write_ts"] is None else (r["actual_ts"] - r["write_ts"]) / H
 
 
+def _mark_lost(records: list[dict[str, Any]]) -> None:
+    """Set `after_lost` on every read whose probe had, at or before it, a request replayed after an interrupted
+    attempt or one that failed after it may have reached the provider: the entry it read may come from a lost write,
+    so its age counts only from the last observed write."""
+    lost = [(r["probe"], r["actual_ts"]) for r in records if r.get("retry") or r.get("cost_estimated")]
+    for r in records:
+        r["after_lost"] = r["action"] not in ("write", "prewarm", "parallel") and any(
+            p == r["probe"] and ts <= r["actual_ts"] for p, ts in lost
+        )
+
+
 def _h(r: dict[str, Any]) -> str:
     """The rounded age for display."""
     if r["hours_after_write"] is None:
         return "an unknown age (no write observed)"
-    if r.get("retry") and r["action"] not in ("write", "prewarm", "parallel"):
-        # the lost attempt of this very step may have rewritten the entry it read
-        return (
-            f"{r['hours_after_write']:g} h from the observed write (replayed: the lost attempt may have written later)"
-        )
+    if r.get("after_lost") or (r.get("retry") and r["action"] not in ("write", "prewarm", "parallel")):
+        return f"{r['hours_after_write']:g} h from the last observed write (a lost attempt may have written later)"
     return f"{r['hours_after_write']:g} h"
 
 
@@ -640,6 +659,16 @@ def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tup
     if e["usage"]["written"] and e["prefix_key"] == t["prefix_key"]:
         return "unknown", f"{at}: the {what} wrote the entry again; the terminal read does not see the original write."
     seen = f"after the {what} [{_hit(e)}] the terminal read at {_h(t)} was [{_hit(t)}]"
+    # the tested entry's age when the early read went out, from the two actual dispatches
+    touched = _age(t) - (t["actual_ts"] - e["actual_ts"]) / H
+    if e["prefix_key"] != t["prefix_key"] and touched >= ttl and not _full_hit(t):
+        # the early read hit another entry and the terminal read missed: whether the tested entry still lived when
+        # the other one was touched is unobserved (a terminal hit would show that it did)
+        return "unknown", (
+            f"{at}: {seen}; the {what} went out at {e['actual_utc']}, {round(touched, 2):g} h after the tested "
+            "entry's observed write, past the documented minimum, so that entry may already have been gone when the "
+            "read touched another one: cannot tell."
+        )
     if _age(t) < ttl:
         return "unknown", f"{at}: {seen}, within the minimum TTL."
     if not _full_hit(t):
@@ -771,6 +800,42 @@ def _arms(records: list[dict[str, Any]], sid: str) -> list[str]:
     return out
 
 
+def _live_prewarm(rows: list[dict[str, Any]]) -> list[str]:
+    """What the S5-live prewarm did, judged from its usage and the observed write before it, not from its plan."""
+    probe = [r for r in rows if r["probe"] == "S5-live"]
+    out = []
+    for pw in [r for r in probe if r["action"] == "prewarm" and "error" not in r]:
+        u = pw["usage"]
+        prior = [
+            r
+            for r in probe
+            if r is not pw and "error" not in r and r["usage"]["written"] and r["actual_ts"] < pw["actual_ts"]
+        ]
+        head = f"S5-live prewarm [{_hit(pw)}]"
+        if any((r.get("retry") or r.get("cost_estimated")) and r["actual_ts"] <= pw["actual_ts"] for r in probe):
+            out.append(f"{head}: a request of the probe was lost before it, so the entry it met is unknown.")
+            continue
+        if not prior:
+            out.append(f"{head}: no earlier write was observed, so it says nothing about a live entry.")
+            continue
+        age = (pw["actual_ts"] - max(r["actual_ts"] for r in prior)) / H
+        since = f"{round(age, 2):g} h after the observed write"
+        if u["cached"] and not u["written"]:
+            out.append(f"{head}, {since}: on a live entry it read the entry and wrote nothing.")
+        elif u["cached"]:
+            out.append(f"{head}, {since}: it read the entry and wrote {u['written']:,} more tokens.")
+        elif u["written"] and age >= _ttl_hours("12h"):
+            out.append(
+                f"{head}, {since}, past the documented 12h minimum: the entry was gone (it may simply have expired) "
+                "and the prewarm wrote a new one, so this says nothing about a prewarm on a live entry."
+            )
+        elif u["written"]:
+            out.append(f"{head}, {since}, within the documented minimum: it found no entry and wrote it again.")
+        else:
+            out.append(f"{head}, {since}: it neither read nor wrote the cache.")
+    return out
+
+
 def _prewarm(records: list[dict[str, Any]]) -> list[str]:
     """Each S5 prewarm read against the S1 55k read of the same planned delay (live jitter keeps the pair), judged
     on both actual ages: a hit and a miss differ only when the entry that hit was at least as old as the one that
@@ -824,6 +889,9 @@ def _prewarm(records: list[dict[str, Any]]) -> list[str]:
 def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[str, Any]] | None = None) -> list[str]:
     """Plain statements derived from the records; no number in them is typed by hand."""
     records = rows if records is None else records
+    _mark_lost(records)
+    if rows is not records:
+        _mark_lost(rows)
     ok = [r for r in rows if "error" not in r]
     out = []
     errors = len(rows) - len(ok)
@@ -847,6 +915,7 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
                 )
             elif r["action"] == "read":
                 out.append(f"{r['probe']} read at {_h(r)} after the prewarm or write: {_hit(r)}.")
+        out += _live_prewarm(rows)
         out += _prewarm(records)
     elif scenario == "S6":
         # From a replayed request, or one that failed after it may have reached the provider, on, the entry a tail
@@ -897,14 +966,21 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
                 f"cache; {len(sent) - len(parallel)} of {len(sent)} copies failed."
             )
         if sent and all("sent_ts" in r and "done_ts" in r for r in sent):
-            # a copy overlapped the others when it went out before every other came back and came back after
-            # every other went out
-            overlapped = sum(
-                all(r["sent_ts"] <= o["done_ts"] and o["sent_ts"] <= r["done_ts"] for o in sent) for r in sent
-            )
+            # Two copies overlapped only when their spans strictly intersect and were apart only when one returned
+            # strictly before the other went out; equal or touching times cannot tell.
+            def pair(r: dict[str, Any], o: dict[str, Any]) -> bool | None:
+                if r["sent_ts"] < o["done_ts"] and o["sent_ts"] < r["done_ts"]:
+                    return True
+                return False if r["done_ts"] < o["sent_ts"] or o["done_ts"] < r["sent_ts"] else None
+
+            each = [[pair(r, o) for o in sent if o is not r] for r in sent]
+            overlapped = sum(all(x is True for x in xs) for xs in each)
+            apart = sum(False in xs for xs in each)
+            unknown = len(sent) - overlapped - apart
             out.append(
-                f"{overlapped} of {len(sent)} copies overlapped every other copy in time (send and return "
-                "times in the table)."
+                f"{overlapped} of {len(sent)} copies overlapped every other copy in time, {apart} did not overlap at "
+                f"least one other, and for {unknown} it is unknown (equal or touching send and return times cannot "
+                "show overlap); the send and return times are in the table."
             )
         elif sent:
             out.append(
@@ -934,6 +1010,7 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
 def write_report(run_dir: Path, state: dict[str, Any]) -> Path:
     journal = reconcile(load_journal(run_dir))
     records = journal.records
+    _mark_lost(records)
     dry = bool(state.get("dry_run"))
     title = "Cache research report" + (" (DRY RUN against the fake client: not provider data)" if dry else "")
     text = reporting.header(
@@ -968,6 +1045,8 @@ def write_report(run_dir: Path, state: dict[str, Any]) -> Path:
             cost += " (long tier)" if r.get("tier") == "long" else ""
             cost += " (estimate: billing unknown)" if r.get("cost_estimated") else ""
             age = "n/a" if r["hours_after_write"] is None else f"{r['hours_after_write']:g}"
+            if r.get("after_lost") and r["hours_after_write"] is not None:
+                age += " (from the last observed write; a lost attempt may have written later)"
             actual = r["actual_utc"]
             if "sent_ts" in r and "done_ts" in r:  # a parallel copy: its own span, to the millisecond
                 actual += f" (sent {_iso_ms(r['sent_ts'])}, returned {_iso_ms(r['done_ts'])})"

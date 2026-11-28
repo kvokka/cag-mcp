@@ -352,12 +352,14 @@ journal, saved after every request of the schedule (a `--smoke --dry-run` in the
 so a resumed process continues the virtual clock and reads the entries the
 stopped one wrote, without sending or charging its requests again. Late steps run as soon as the process is back; every
 record carries the planned and the actual UTC time and the hours since the actual write of the cache entry it
-reads (a read that missed and wrote the entry again counts as a write). That age is unavailable (`n/a` in the
+reads (a read that missed and wrote the entry again counts as a write; a write or prewarm step whose usage shows
+that it only read a live entry and wrote nothing is dated from the earlier write it read). That age is unavailable (`n/a` in the
 table) when no write of the probe was observed, for example when the write failed or its response carried no
 `usage`. The report compares ages from the unrounded timestamps (`actual_ts`, `write_ts`) and rounds them only for
-display. A row whose step was sent again after an interrupted attempt is marked "replayed" in the table, and wherever the
-report lists the age of such a read it says that the age counts from the observed write while the lost attempt may
-have written the entry later. A
+display. A row whose step was sent again after an interrupted attempt is marked "replayed" in the table. The age of
+every read of a probe that, at or before it, had such a replay or a failed request that may have reached the provider
+is marked, in the table and wherever the report lists it, as counted from the last observed write while a lost
+attempt may have written the entry later. A
 lifetime conclusion (S1, S8) leaves out reads of unknown age and the reads of a probe that was sent
 again after an interrupted attempt, and says which reads it left out; their rows and cost stay in the table. It says
 that no warm-up is needed within the minimum TTL only when a counted read inside the minimum hit and none missed,
@@ -386,7 +388,9 @@ earlier breakpoint), and its control's terminal read missed at an actual age at 
 hit (a control that missed later fits one natural lifetime between the two ages); and no end point contradicts it.
 A control that lived as long, within 0.25 h, gives "does not show"; a trial whose terminal read missed less than
 one minimum TTL after the read at 11 h (measured between the two dispatch times, since in S3 the short and the
-long entry are written one after the other) gives "did not keep the entry"; anything else (a missing write, a replayed
+long entry are written one after the other) gives "did not keep the entry", except in S3 and S4 when the short read
+went out a full minimum TTL or more after the long entry's observed write: then the long entry may already have been
+gone when the short one was touched, and the end point names the delayed read and stays inconclusive; anything else (a missing write, a replayed
 request, a missing or failed control, ages too far apart, a miss a full TTL after the read) is reported as observed
 and the extension as inconclusive, since an entry that simply lives longer than the minimum
 gives the same hits. S5 pairs each prewarm read with the S1 55k read of the same planned delay (1, 11, 12.5 and
@@ -397,14 +401,19 @@ that hit was younger, one shared lifetime between the two ages explains both and
 reads with the same outcome count as agreeing only when their actual ages are within 0.25 h of each other; further
 apart, the pair keeps its line and is not counted (an entry may have lived past the younger age and not the older).
 "Did not match" needs a counted difference, "matched" needs all four pairs counted and agreeing, and anything else
-is reported as inconclusive. S6 gives each tail's usage and cost, says when a tail neither read nor wrote the cache,
+is reported as inconclusive. For the S5-live prewarm the report reads what it met from its own usage and the observed
+write before it: on a live entry (a read, no write), or past the documented minimum a new write that says nothing about
+a live entry, or within the minimum an entry that was gone. S6 gives each tail's usage and cost, says when a tail neither read nor wrote the cache,
 and makes no claim about the prefix being billed again when no earlier write of it was observed, or when a request of
 the probe was replayed after an interrupted attempt or failed after it may have reached the provider at or before
 that tail (the entry it read may come from the lost write); a tail that missed and wrote the prefix past the
 documented 12 h minimum is reported as a possibly expired prefix, not as a write caused by the tail. S7 reports only
 what the usage and the clock show: how many copies succeeded, failed, billed a write and read from the cache, and how
-many copies overlapped every other copy in time, or that this is unknown when the send and return times were not
-recorded. Each copy's record carries its own `sent_ts` and `done_ts`, its actual time is its own dispatch time, and
+many copies overlapped every other copy in time, how many did not overlap at least one other, and for how many this
+is unknown. Two copies overlapped only when their spans strictly intersect and were apart only when one returned
+strictly before the other went out; equal or touching times, and records without the times, leave it unknown. Each
+copy's record carries its own `sent_ts` and `done_ts`, read from the run clock right before and after its client
+call; its actual time is its own dispatch time, and
 the table shows both to the millisecond. When the parallel step was sent again after an interrupted attempt it says
 so (then it need not be a cold start). It draws no conclusion about how the provider handled the concurrent requests. S8 lists the usage of the request above 272,000 input tokens and the
 documented tier it was estimated at. The header gives the run's date and time in UTC, the mode, and the versions

@@ -616,7 +616,9 @@ def apply_edits(root: Path, files: dict[str, str], edits: list[dict], level: int
 
     `files` are the selected files of the copy at `root`; only those are written. Returns the new contents.
     Each edit's expected fact (`old` at level 0, `anchor` above) must resolve to the very text the edit replaced, or
-    else the level is refused: a quote of an earlier copy of the same text would be scored as the edited fact.
+    else the level is refused: a quote of an earlier copy of the same text would be scored as the edited fact. An edit
+    whose `new` text is its `old` one, or whose anchor is also part of the `old` text (whitespace normalized, as
+    citations match), is refused too: it would score the original fact as the edited one.
     """
     new = dict(files)
     spans: dict[str, tuple[str, int, int]] = {}  # edit id -> (path, start, end) offsets of the text it put there
@@ -627,8 +629,16 @@ def apply_edits(root: Path, files: dict[str, str], edits: list[dict], level: int
         if at < 0:
             raise SystemExit(f"edit {e['id']}: `old` text not found in {path}")
         fact = e["new"] if level else e["old"]
-        if level and " ".join(e["anchor"].split()) not in " ".join(e["new"].split()):
+        old, new_fact, anchor = (" ".join(e[k].split()) for k in ("old", "new", "anchor"))  # as citations match
+        if new_fact == old:
+            raise SystemExit(f"edit {e['id']}: its `new` text is its `old` text, so it changes no fact")
+        if level and anchor not in new_fact:
             raise SystemExit(f"edit {e['id']}: its anchor `{e['anchor']}` is not part of its `new` text")
+        if anchor in old:
+            raise SystemExit(
+                f"edit {e['id']}: its anchor `{e['anchor']}` is also part of its `old` text, so it does not tell the "
+                "edited fact from the original"
+            )
         delta = len(fact) - len(e["old"])
         for k, (p, s, end) in spans.items():
             if p != path or end <= at:
@@ -700,6 +710,8 @@ def run_overlay(
         total = sum(len(t.encode()) for t in sys_.files.values())
         for e in edits:
             base = {"level": level, "changed_percent": round(100 * changed / total, 2), "edit": e["id"]}
+            # the most uncached input a request that read or wrote its whole prefix can report (the engine's tail)
+            base["tail_max_tokens"] = provider.tail_token_bound([f"Question: {e['question'].strip()}"], True)
             q = {"type": "direct", "expected": [{"path": e["path"], "anchor": e["anchor"] if level else e["old"]}]}
             started = time.monotonic()
             try:
@@ -732,6 +744,9 @@ def check_overlay(rows: list[dict]) -> list[str]:
     A later row measures an overlay only when level 0 succeeded on one snapshot that the provider cache holds, and
     the row answered from that snapshot, sent an overlay and read the whole cached base: at least the prefix tokens
     that level 0 wrote or read (cached plus written). A read of only part of the prefix is no answer from the base.
+    That number is the size of the base only when a level-0 request is shown to have read or written everything up
+    to its cache breakpoint: its uncached input fits in its question (`tail_max_tokens`, from
+    `provider.tail_token_bound`); otherwise every level-0 request may have cached as little, and the base is unknown.
     """
     level0 = [r for r in rows if r["level"] == 0]
     ok0 = [r for r in level0 if "error" not in r]
@@ -745,6 +760,11 @@ def check_overlay(rows: list[dict]) -> list[str]:
     elif ok0 and not any(r["tokens"]["cached"] or r["tokens"]["written"] for r in ok0):
         problems.append(
             "level 0 neither wrote nor read the provider cache (is the corpus below the provider's cache minimum?)"
+        )
+    elif ok0 and not any(r["tokens"]["uncached"] <= r.get("tail_max_tokens", -1) for r in ok0):
+        problems.append(
+            "no level-0 request is shown to have cached its whole prefix (each left more uncached input than its "
+            "question can hold), so the size of the cached base is unknown"
         )
     base = None if problems or not ok0 else ok0[0]["snapshot"]
     cover = max((r["tokens"]["cached"] + r["tokens"]["written"] for r in ok0), default=0) if base else 0
@@ -929,6 +949,15 @@ def write_report(out: Path, corpus: Path, rows: list, overlay: list, systems: li
     return report
 
 
+def live_client(key: str, url: str) -> Any:
+    """The OpenAI client of a live run: one transport attempt per request (no SDK retries), so the billing a row
+    records, or marks unknown, covers the only request it sent."""
+    try:
+        return provider.make_client("openai", key, url, retries=0)
+    except provider.ProviderError as e:
+        raise SystemExit(str(e)) from None
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--corpus", type=Path, required=True, help="corpus directory (never modified)")
@@ -957,7 +986,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         key = os.environ.get("CAG_MCP_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
         url = os.environ.get("CAG_MCP_URL", "https://api.openai.com/v1")
-        client, claude = provider.make_client("openai", key, url), real_claude
+        client, claude = live_client(key, url), real_claude
     if out.resolve().is_relative_to(args.corpus.resolve()):  # the artifacts would become part of the corpus
         raise SystemExit(f"--out {out} is inside the corpus {args.corpus}; choose a directory outside it")
     out.mkdir(parents=True, exist_ok=True)

@@ -534,7 +534,9 @@ it has and marks the row's tokens incomplete. When some row's dollar amount is u
 without an envelope, a response without usage, a reply or model without a price) the cost column shows the sum of
 the known amounts marked `known subtotal`; when some row's usage is unknown the `token counts` column says `known
 subtotal` (otherwise `complete`). Missing usage is never recorded as zero; a provider refusal (4xx) counts as
-unbilled. A system with no known dollar amount shows `tokens only`, so a broken system never looks fast or cheap.
+unbilled. A live run builds its OpenAI client with `max_retries = 0`: every request is one transport attempt, so a
+failed row's billing covers the only request it sent (a 5xx whose retry the SDK would have answered with a 4xx
+would otherwise be marked complete). A system with no known dollar amount shows `tokens only`, so a broken system never looks fast or cheap.
 The grep agent's cost is the one `claude -p` reports. The benchmark has no spend guard of its own.
 
 Every mismatch goes to a judge (`claude -p` on Opus 5.5): a row with no overlap, or whose `answered` disagrees with
@@ -558,13 +560,19 @@ citations as the mean of the per-answer ratios). Each edit replaces the first oc
 harness tracks the lines of that replacement: padding never touches them, also when the fact spans several lines.
 Every expected fact (the `old` text at level 0, `anchor` above it) must resolve, as a citation of it would, to the
 lines the edit replaced. Above level 0 the `anchor` must also be part of the edit's `new` text (whitespace
-normalized), so text that merely shares a line with the replacement is refused; when it is missing, or an earlier copy of the same text in the file comes first, the run
+normalized), so text that merely shares a line with the replacement is refused. An edit whose `new` text is its
+`old` text (whitespace normalized: padding alone would make every level look edited), or whose `anchor` is also part
+of its `old` text (a quote of the original fact would then match it), is refused too; when it is missing, or an earlier copy of the same text in the file comes first, the run
 stops with the edit's id. All levels are checked before the first request. There is no
 warm-up call: the snapshot and cache written by the measured questions (or by level 0's own questions) are the base,
 and every later level should answer from that snapshot with the edits in the overlay. The harness checks it: level 0
 must succeed on one snapshot that wrote or read the provider cache, and a later row counts as measured only when it
 answered from that snapshot, sent an overlay and read the whole cached base, at least the prefix tokens level 0
-wrote or read (a read of part of the prefix is no answer from the base; a response without usage proves neither). The report gives the count per level, computes
+wrote or read (a read of part of the prefix is no answer from the base; a response without usage proves neither).
+That number is the size of the base only when some level-0 request is shown to have cached everything up to its
+breakpoint: its uncached input fits in its question (the question's bytes and those of the answer schema, as a token
+is at least one byte, plus the 256-token slack of the research rule above; `tail_max_tokens` on each row).
+Otherwise the run reports that it could not measure cached overlays and every edited level shows `n/a`. The report gives the count per level, computes
 an edited level's file hit, lines overlap and verified citations from its measured rows only (`n/a` when there are
 none; `overlay.jsonl` keeps every row) and says plainly when the run could not measure cached overlays, for example when level 0 failed or the corpus is below the
 provider's cache minimum.

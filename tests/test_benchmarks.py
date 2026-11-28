@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import openai
 import pytest
@@ -123,7 +124,9 @@ def test_an_edited_levels_metrics_count_only_its_measured_rows(tmp_path: Path):
     bad = {"file_hit": False, "line_overlap": False, "verified_ratio": 0.0, "changed_percent": 5}
     ok = {"snapshot": "s1", "overlay_bytes": 40, "tokens": tokens}
     rows = [
-        {"level": 0, "snapshot": "s1", "overlay_bytes": 0, "tokens": tokens} | good | {"changed_percent": 0},
+        {"level": 0, "snapshot": "s1", "overlay_bytes": 0, "tokens": tokens, "tail_max_tokens": 300}
+        | good
+        | {"changed_percent": 0},
         {"level": 5} | ok | good,
         {"level": 5} | ok | bad | {"snapshot": "s2"},  # a fresh snapshot: not a measured overlay
     ]
@@ -140,7 +143,7 @@ def test_a_failed_level_0_or_a_drifting_row_is_not_a_measured_overlay():
     rows = [{"level": 0, "error": "provider down"}, {"level": 5} | ok]
     assert "level-0 request failed" in bench.check_overlay(rows)[0] and rows[1]["overlay_measured"] is False
     rows = [
-        {"level": 0, "snapshot": "s1", "overlay_bytes": 0, "tokens": tokens},
+        {"level": 0, "snapshot": "s1", "overlay_bytes": 0, "tokens": tokens, "tail_max_tokens": 300},
         {"level": 5} | ok,
         {"level": 10} | ok | {"snapshot": "s2"},
         {"level": 25} | ok | {"overlay_bytes": 0},
@@ -155,6 +158,38 @@ def test_a_failed_level_0_or_a_drifting_row_is_not_a_measured_overlay():
         rows[5]["not_measured"]
         == "only part of the cached base was read (1,024 of the 2,000 prefix tokens level 0 wrote or read)"
     )
+
+
+def test_an_overlay_base_not_shown_whole_counts_no_edited_row(tmp_path: Path):
+    # The fixture caches about 2,000 base tokens; here every write and read reports at most 1,024 of them, and the
+    # rest as uncached input. The most level 0 cached, 1,024, is then no evidence of the size of the base.
+    edits = bench.load_jsonl(FIXTURE / "edits.jsonl")
+    client = bench.BenchClient()
+    create = client._create
+
+    def capped(**req):
+        out = create(**req)
+        d = out.usage.input_tokens_details
+        d.cached_tokens = min(d.cached_tokens, 1_024)
+        w = d.cache_write_tokens_details
+        d.cache_write_tokens = min(d.cache_write_tokens, 1_024)
+        w.ttl_12h_tokens, w.ttl_30m_tokens = min(w.ttl_12h_tokens, 1_024), min(w.ttl_30m_tokens, 1_024)
+        return out
+
+    client.responses = SimpleNamespace(create=capped)
+    rows = bench.run_overlay(tmp_path / "w", FIXTURE / "corpus", ["**/*.md"], edits, tmp_path, client, "")
+    later = [r for r in rows if r["level"]]
+    assert all("error" not in r and r["tokens"]["cached"] == 1_024 for r in later)  # the raw usage is kept
+    assert not any(r["overlay_measured"] for r in later)
+    assert all(r["not_measured"] == "no cached level-0 base" for r in later)
+    (problem,) = bench.check_overlay(rows)
+    assert "no level-0 request is shown to have cached its whole prefix" in problem
+    report = bench.write_report(tmp_path, FIXTURE / "corpus", [], rows, ["cag:gpt-6-luna"], True).read_text()
+    assert "could not measure cached overlays" in report
+    assert all(line.endswith("| 0/2 | n/a | n/a | n/a |") for line in level_rows(report, 5, 10, 25, 50))
+    # the control: the whole base, measured at every edited level
+    rows = bench.run_overlay(tmp_path / "w2", FIXTURE / "corpus", ["**/*.md"], edits, tmp_path, bench.BenchClient(), "")
+    assert bench.check_overlay(rows) == [] and all(r["overlay_measured"] for r in rows if r["level"])
 
 
 def test_overlay_run_makes_no_warm_up_call(tmp_path: Path):
@@ -652,6 +687,44 @@ def test_padding_keeps_a_multiline_fact_whole_and_a_citation_of_it_overlaps(tmp_
     assert bench.score(q, {"answered": True, "citations": [cite]}, expected)["line_overlap"]
 
 
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        (  # the fact replaced by itself: padding alone would make every level look edited
+            {"new": "Widget requires Python 3.12 or newer.", "anchor": "Widget requires Python 3.12 or newer."},
+            "its `new` text is its `old` text",
+        ),
+        (  # whitespace aside, the same fact
+            {"new": "Widget requires  Python 3.12\nor newer.", "anchor": "Widget requires Python"},
+            "its `new` text is its `old` text",
+        ),
+        (  # an anchor both versions share: a quote of the old fact would match it
+            {"anchor": "Widget requires Python"},
+            "is also part of its `old` text",
+        ),
+    ],
+    ids=["no-op", "no-op-whitespace", "shared-anchor"],
+)
+def test_an_edit_that_does_not_change_the_scored_fact_is_refused_before_any_request(tmp_path: Path, change, message):
+    edit = bench.load_jsonl(FIXTURE / "edits.jsonl")[0] | change
+    client = bench.BenchClient()
+    with pytest.raises(SystemExit, match=f"edit e1: .*{message}"):
+        bench.run_overlay(tmp_path, FIXTURE / "corpus", ["**/*.md"], [edit], tmp_path, client, "")
+    assert client.calls == []
+    # the control: the genuine 3.12 to 3.13 edit runs and scores 3.13 at the edited levels
+    rows = bench.run_overlay(
+        tmp_path / "w",
+        FIXTURE / "corpus",
+        ["**/*.md"],
+        bench.load_jsonl(FIXTURE / "edits.jsonl")[:1],
+        tmp_path,
+        client,
+        "",
+    )
+    assert all("error" not in r and r["line_overlap"] for r in rows) and client.calls
+    assert all("3.13" in r["answer"] for r in rows if r["level"])
+
+
 def test_an_overlay_level_whose_expected_fact_is_missing_is_refused(tmp_path: Path):
     edit = bench.load_jsonl(FIXTURE / "edits.jsonl")[0] | {"anchor": "Widget requires Python 4."}
     client = bench.BenchClient()
@@ -814,7 +887,6 @@ def test_a_billed_failed_grep_reply_keeps_its_usage(tmp_path: Path, monkeypatch,
 
 @pytest.mark.parametrize("system", ["cag:gpt-6-luna", "full-nocache:gpt-6-luna"])
 def test_a_failed_response_without_usage_makes_the_cost_a_known_subtotal(tmp_path: Path, system: str):
-    from types import SimpleNamespace
 
     sys_ = _systems(tmp_path)
     healthy, sent = sys_.client.responses.create, []
@@ -931,3 +1003,33 @@ def test_a_priced_claude_reply_records_only_the_token_counts_it_reported(
     report = bench.write_report(tmp_path, tmp_path, [row], [], ["grep:haiku"], True).read_text()
     assert ("| known subtotal | 0.0020 |" in report) is not complete
     assert ("| complete | 0.0020 |" in report) is complete
+
+
+@pytest.mark.parametrize(("statuses", "complete"), [((500, 400), False), ((400,), True)], ids=["500-then-400", "400"])
+def test_a_live_benchmark_request_is_one_transport_attempt(tmp_path: Path, monkeypatch, statuses, complete):
+    import httpx2 as httpx
+
+    sent = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        status = statuses[min(len(sent), len(statuses)) - 1]
+        return httpx.Response(status, json={"error": {"message": f"status {status}", "type": "x"}})
+
+    real = bench.provider.openai.OpenAI
+    monkeypatch.setattr(
+        bench.provider.openai,
+        "OpenAI",
+        lambda **kw: real(**kw, http_client=httpx.Client(transport=httpx.MockTransport(handler))),
+    )
+    client = bench.live_client("sk-test", "http://127.0.0.1:9/v1")
+    work = tmp_path / "w"
+    work.mkdir()
+    root = bench.copy_corpus(FIXTURE / "corpus", work, ["**/*.md"])
+    sys_ = bench.Systems(work, root, ["**/*.md"], client, None, "sk-test")
+    q = {"id": "q", "type": "direct", "question": "Which Python version does Widget require?", "expected": []}
+    (row,) = bench.run_questions(sys_, ["full-nocache"], [q], tmp_path, no_judge)
+    # one attempt: a 500 may have been billed with unknown usage, so the row's billing is not complete; a refused
+    # 400 is unbilled, so it is
+    assert len(sent) == 1 and "error" in row
+    assert row["tokens_complete"] is complete and row["cost_complete"] is complete

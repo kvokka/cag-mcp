@@ -595,64 +595,35 @@ def _plain(u: dict[str, Any]) -> int:
     return u["input"] - u["cached"] - u["written"]
 
 
-def _least_plain(r: dict[str, Any], rows: list[dict[str, Any]]) -> int | None:
-    """The smallest ordinary input of any successful request (prewarms aside) with `r`'s tail, in the run (stamped
-    by `_mark_tail`) or else in `rows`. The tail is the same text on all of them and a request's ordinary input is
-    its tail plus whatever of its prefix it neither read nor wrote, so the tail is at most this number, and a request
-    whose ordinary input is larger did not reach its breakpoint."""
-    if "least_plain" in r:
-        return r["least_plain"]
-    tail = r["action"] == "tail"
-    plain = [
-        _plain(x["usage"])
-        for x in rows
-        if "error" not in x and x["action"] != "prewarm" and (x["action"] == "tail") == tail and "input" in x["usage"]
-    ]
-    return min(plain, default=None)
-
-
-def _mark_tail(records: list[dict[str, Any]]) -> None:
-    """Set `least_plain` (see `_least_plain`) on every successful record, from all of `records`."""
-    ok = [r for r in records if "error" not in r and "input" in r.get("usage", {})]
-    for r in ok:
-        r.pop("least_plain", None)
-    least = {tail: _least_plain({"action": "tail" if tail else "read"}, ok) for tail in (True, False)}
-    for r in ok:
-        r["least_plain"] = least[r["action"] == "tail"]
+def _reached(r: dict[str, Any]) -> bool:
+    """Whether the successful request `r` read or wrote everything up to its last breakpoint, shown independently of
+    any other request: its ordinary input fits in what can follow that breakpoint (`provider.tail_token_bound`: the
+    tail's bytes, as a token is at least one byte, plus a fixed slack). A request with more ordinary input left part of
+    its prefix neither read nor written, however many requests did the same."""
+    u = r.get("usage") or {}
+    if "error" in r or "input" not in u:
+        return False
+    return _plain(u) <= provider.tail_token_bound([OVERLAY, TAIL] if r["action"] == "tail" else [TAIL], False)
 
 
 def _coverage(r: dict[str, Any], rows: list[dict[str, Any]]) -> tuple[int | None, str]:
     """The tokens up to `r`'s breakpoint that a whole-entry read takes, and where that number comes from; None (with
-    the reason) when nothing observed independently of `r`'s own cached tokens establishes it.
+    the reason) when no observed request of its probe and prefix up to `r` (`r` included) reached its breakpoint
+    (`_reached`), the only independent evidence of where the breakpoint lies.
 
-    In order: the most that an earlier observed write of its probe and prefix in `rows` left in the cache (that
-    request's cached plus written tokens: a later write that covers fewer tokens does not shrink the prefix); its own
-    cached plus written tokens when it wrote some (a request writes what it does not read up to its breakpoint);
-    else, for a prefix never written on its own (an S4 short read), its input less the tail that an earlier observed
-    write of the probe with the same tail measured (that write's ordinary input), but only when that write reached its
-    breakpoint: its ordinary input is no larger than that of any other request with the same tail (`_least_plain`).
-    A read that wrote nothing gives no measure of its own prefix.
+    With such evidence, the number is the most that any of them covered: the cached plus written tokens of every
+    earlier observed write of the prefix (a lower bound: a later write that covers fewer tokens does not shrink the
+    prefix) and of every request that reached the breakpoint, `r` itself among them.
     """
-    u = r["usage"]
-    mine = [x["usage"] for x in _before(r, rows) if x["prefix_key"] == r["prefix_key"] and x["usage"]["written"]]
-    if mine:
-        return max(w["cached"] + w["written"] for w in mine), "the largest observed write of its prefix left"
-    if u["written"]:
-        return u["cached"] + u["written"], "it read or wrote up to its breakpoint"
-    same_tail = [
-        x["usage"]
-        for x in _before(r, rows)
-        if x["usage"]["written"] and (x["action"] == "tail") == (r["action"] == "tail") and "input" in x["usage"]
-    ]
-    if not (same_tail and "input" in u):
-        return None, "no observed write of the probe measures its prefix"
-    tail, least = _plain(same_tail[-1]), _least_plain(r, rows)
-    if least is None or tail > least:
-        return None, (
-            f"the write that would measure its tail left {tail:,} tokens as ordinary input, more than the {least:,} "
-            "of another request with the same tail, so it did not reach its breakpoint and measures no tail"
-        )
-    return u["input"] - tail, f"its prefix holds (its input of {u['input']:,} less a tail of {tail:,} tokens)"
+    earlier = [x for x in _before(r, rows) if x["prefix_key"] == r["prefix_key"]]
+    proof = [x for x in earlier + [r] if _reached(x)]
+    if not proof:
+        return None, "no observed request of its prefix is shown to have reached its breakpoint"
+    writes = [x for x in earlier if x["usage"]["written"]]
+    cover = max(x["usage"]["cached"] + x["usage"]["written"] for x in writes + proof)
+    if any(x["usage"]["cached"] + x["usage"]["written"] == cover for x in writes):
+        return cover, "the largest observed write of its prefix left"
+    return cover, "it read or wrote up to its breakpoint"
 
 
 def _state(r: dict[str, Any], rows: list[dict[str, Any]]) -> str:
@@ -732,10 +703,11 @@ def _rows(records: list[dict[str, Any]], **match: Any) -> list[dict[str, Any]]:
 
 
 def _lifetime(reads: list[dict[str, Any]], ttl: str, label: str, rows: list[dict[str, Any]]) -> list[str]:
-    """Lifetime claims from `reads` whose original write was observed and whose probe (in `rows`) was never sent
-    again after an interrupted attempt: a lost request may have written or read the entry."""
+    """Lifetime claims from `reads` whose original write was observed and reached its breakpoint (`_wrote`; a
+    partial write leaves an entry of another size than the label) and whose probe (in `rows`) was never sent again
+    after an interrupted attempt: a lost request may have written or read the entry."""
     replayed = {r["probe"] for r in rows if r.get("retry")}
-    excluded = [r for r in reads if _ages(r) is None or r["probe"] in replayed]
+    excluded = [r for r in reads if _ages(r) is None or r["probe"] in replayed or not _wrote(rows, r)]
     reads = [r for r in reads if r not in excluded]
     partial = [r for r in reads if _state(r, rows) == "partial"]
     hit = [r for r in reads if _state(r, rows) == "full"]
@@ -744,7 +716,8 @@ def _lifetime(reads: list[dict[str, Any]], ttl: str, label: str, rows: list[dict
     if excluded:
         out.append(
             f"{label}: {len(excluded)} reads ({', '.join(r['probe'] for r in excluded)}) are left out of the lifetime: "
-            "their original write was not observed or their probe was sent again after an interrupted attempt."
+            "their original write was not observed or did not reach its breakpoint, or their probe was sent again "
+            "after an interrupted attempt."
         )
     if partial:
         out.append(
@@ -791,11 +764,13 @@ def _planned_h(r: dict[str, Any]) -> float:
 
 
 def _wrote(rows: list[dict[str, Any]], read: dict[str, Any]) -> bool:
-    """A successful write (or prewarm) step billed a write of the prefix that `read` reads."""
+    """A successful write (or prewarm) step billed a write of the prefix that `read` reads and reached its breakpoint
+    (`_reached`): only then is the entry the one the step was meant to write, comparable with another arm's."""
     return any(
         r["action"] in ("write", "prewarm")
         and r["prefix_key"] == read["prefix_key"]
         and r.get("usage", {}).get("written")
+        and _reached(r)
         for r in rows
     )
 
@@ -823,7 +798,10 @@ def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tup
         return "unknown", f"{at}: the terminal read failed or did not run."
     t = term[0]
     if not _wrote(trial, t):
-        return "unknown", f"{at}: no billed write of the tested prefix was recorded for the trial."
+        return (
+            "unknown",
+            f"{at}: no billed write of the tested prefix that reached its breakpoint was recorded for the trial.",
+        )
     if e["usage"]["written"] and e["prefix_key"] == t["prefix_key"]:
         return "unknown", f"{at}: the {what} wrote the entry again; the terminal read does not see the original write."
     if _state(e, trial) == "partial":
@@ -865,7 +843,11 @@ def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tup
         return "unknown", f"{at}: {seen}; its control read failed or did not run."
     c = ctl[0]
     if not _wrote(control, c):
-        return "unknown", f"{at}: {seen}; no billed write of the tested prefix was recorded for the control."
+        return (
+            "unknown",
+            f"{at}: {seen}; no billed write of the tested prefix that reached its breakpoint was recorded for the "
+            "control.",
+        )
     seen += f"; the control without the {what} was [{_hit(c)}] at {_h(c)}"
     c_lo, c_hi = _ages(c)
     gap = (t_lo - c_hi, t_hi - c_lo)  # how much older the trial's hit was than the control
@@ -962,7 +944,7 @@ def _arms(records: list[dict[str, Any]], sid: str) -> list[str]:
         why = (
             "a request of the probe was sent again after an interrupted attempt"
             if any(r.get("retry") for r in rows)
-            else "no billed original write was recorded"
+            else "no billed original write that reached its breakpoint was recorded"
             if not (_wrote(rows, lg) and (sid == "S4" or _wrote(rows, s)))  # S4 never writes the short prefix alone
             else "; ".join(partial)
             if partial
@@ -1030,14 +1012,21 @@ def _live_prewarm(rows: list[dict[str, Any]]) -> list[str]:
         prior = [
             r
             for r in probe
-            if r is not pw and "error" not in r and r["usage"]["written"] and r["actual_ts"] < pw["actual_ts"]
+            if r is not pw
+            and "error" not in r
+            and r["usage"]["written"]
+            and _reached(r)
+            and r["actual_ts"] < pw["actual_ts"]
         ]
         head = f"S5-live prewarm [{_hit(pw)}]"
         if any((r.get("retry") or r.get("cost_estimated")) and r["actual_ts"] <= pw["actual_ts"] for r in probe):
             out.append(f"{head}: a request of the probe was lost before it, so the entry it met is unknown.")
             continue
         if not prior:
-            out.append(f"{head}: no earlier write was observed, so it says nothing about a live entry.")
+            out.append(
+                f"{head}: no earlier write that reached its breakpoint was observed, so it says nothing about a live "
+                "entry."
+            )
             continue
         lo, hi = _between(max(prior, key=lambda r: r["actual_ts"]), pw)  # from that write's call boundaries
         since = f"{_range_h(lo, hi)} h after the observed write"
@@ -1050,6 +1039,11 @@ def _live_prewarm(rows: list[dict[str, Any]]) -> list[str]:
             out.append(
                 f"{head}, {since}: it is not shown to have read the whole entry ({_cover(pw, probe)}), so this says "
                 "nothing about a prewarm on a whole live entry."
+            )
+        elif u["written"] and not _reached(pw):
+            out.append(
+                f"{head}, {since}: it wrote {u['written']:,} tokens but is not shown to have reached its breakpoint "
+                f"({_cover(pw, probe)}): a partial write, which does not show that it wrote the entry again."
             )
         elif u["written"] and hi >= ttl:
             past = "past" if lo >= ttl else "possibly past"
@@ -1086,7 +1080,10 @@ def _prewarm(records: list[dict[str, Any]]) -> list[str]:
         if any(r.get("retry") for r in records if r["probe"] in (pw["probe"], c["probe"])):
             kind, line = "unusable", line + " (not counted: a request was sent again after an interrupted attempt)."
         elif not (_wrote(records, pw) and _wrote(records, c)) or _ages(pw) is None or _ages(c) is None:
-            kind, line = "unusable", line + " (not counted: no billed original write was recorded)."
+            kind, line = (
+                "unusable",
+                line + " (not counted: no billed original write that reached its breakpoint was recorded).",
+            )
         elif partial := [r for r in (pw, c) if states[id(r)] == "partial"]:
             kind, line = (
                 "unusable",
@@ -1136,7 +1133,6 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
     """Plain statements derived from the records; no number in them is typed by hand."""
     records = rows if records is None else records
     _mark_lost(records)
-    _mark_tail(records)
     if rows is not records:
         _mark_lost(rows)
     ok = [r for r in rows if "error" not in r]
@@ -1181,9 +1177,9 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
                     "reached the provider, at or before this one, so the entry it read may come from a lost write: "
                     "this cannot show whether a tail bills the prefix again."
                     if any(ts <= r["actual_ts"] for ts in lost)
-                    else "no earlier write of the prefix was observed, so this cannot show whether a tail bills the "
-                    "prefix again."
-                    if ages is None
+                    else "no earlier write of the prefix that reached its breakpoint was observed, so this cannot show "
+                    "whether a tail bills the prefix again."
+                    if ages is None or not _wrote(_before(r, rows), r)
                     else f"it is not shown to have read the whole prefix ({_cover(r, rows)}), so this cannot show "
                     "whether a tail bills the prefix again."
                     if state == "partial"
@@ -1195,7 +1191,8 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
                     if not u["written"]
                     else f"it wrote {u['written']:,} tokens, less than the {cover:,} the largest observed write of the "
                     "prefix left: a partial write, which does not show that a tail bills the whole prefix again."
-                    if u["written"] < cover  # never None here: a tail that wrote measures its own
+                    if u["written"]
+                    < cover  # never None here: the earlier write that reached its breakpoint measures it
                     else f"the prefix was written again {_h(r)} after its observed write, "
                     f"{'past' if ages[0] >= ttl else 'possibly past'} the documented 12h minimum: it may simply have "
                     "expired, so this does not show that appending a tail bills it again."

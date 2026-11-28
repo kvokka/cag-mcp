@@ -370,18 +370,20 @@ across the whole range; it rounds only for display, where the age shows as `a to
 that spans the minimum counts neither as within it nor past it, and a miss that may lie within the minimum is
 reported as such, not as an early death.
 
-A read counts as having read its whole entry only when its cached tokens reach the coverage of its prefix, measured
-independently of its own cached tokens: the most that an earlier observed write of its probe and prefix left in the
-cache (that request's cached plus written tokens; a later write that covers fewer tokens does not shrink the prefix);
-without such a write, its own cached plus written tokens when it wrote some (a request writes what it does not read up
-to its breakpoint); and for a read that wrote nothing (an S4 short read, whose prefix is never written on its own),
-its input less the tail that an earlier observed write of the same probe and tail measured (that write's ordinary
-input: its input less its cached and written tokens). That write measures the tail only when it reached its
-breakpoint: the tail is the same text on every request, so a write whose ordinary input is larger than that of any
-other successful request of the run with the same tail (prewarms aside) left some of its prefix uncached, and the
-short read's coverage is then reported as unknown. (A provider that caches in fixed-size blocks would leave a
-different remainder on each prefix, and the S4 short reads would then all be unknown.) A read that wrote nothing and
-has no such write has no measured coverage and is not counted as a whole-entry read. A read whose entry was not read
+A request reached its breakpoint when its ordinary input (input less cached and written tokens) fits in what can
+follow that breakpoint: the bytes of its tail (the question, and the overlay of an S6 tail), since a token is at least
+one byte, plus 256 tokens for the framing of the messages and a cache that might stop short of the breakpoint by less
+than one block (a cautious choice of the harness, not a provider fact; `TAIL_SLACK_TOKENS` in `provider.py`). That is
+the only evidence of where the breakpoint lies that does not depend on other requests: requests that all stop equally
+short of their breakpoints look alike, so no comparison among them can certify one. A read counts as having read its
+whole entry only when some observed request of its probe and prefix, up to and including the read itself, reached
+its breakpoint, and the read's cached tokens reach the most that any of those requests and any earlier observed write
+of the prefix covered (cached plus written tokens; a later write that covers fewer tokens does not shrink the
+prefix, and the largest observed write is a lower bound). An S4 short read, whose prefix is never written on its own,
+is thus shown whole only by its own usage: cached tokens and no more ordinary input than its tail allows. A read with
+no such request has unknown coverage and is not counted as a whole-entry read. An original write counts (for the
+lifetime, the canary, the extension controls and the prewarm comparison) only when it reached its breakpoint: a write
+that stopped short leaves an entry of another size than the one tested, not comparable with the other arm's. A read whose entry was not read
 has no cached tokens, or exactly what an earlier request of a shorter prefix of the probe left (the 5k start of an S3
 long read). Any other read is "not shown to have read its whole entry": some cached tokens, or most of the input, are
 no evidence that the whole entry was read. Such a read keeps its raw usage in the table and its
@@ -391,8 +393,8 @@ left. A row whose step was sent again after an interrupted attempt is marked "re
 every read of a probe that, at or before it, had such a replay or a failed request that may have reached the provider
 is marked, in the table and wherever the report lists it, as counted from the last observed write while a lost
 attempt may have written the entry later. A
-lifetime conclusion (S1, S8) leaves out reads of unknown age and the reads of a probe that was sent
-again after an interrupted attempt, and says which reads it left out; their rows and cost stay in the table. It says
+lifetime conclusion (S1, S8) leaves out reads of unknown age, reads whose original write did not reach its
+breakpoint and the reads of a probe that was sent again after an interrupted attempt, and says which reads it left out; their rows and cost stay in the table. It says
 that no warm-up is needed within the minimum TTL only when a counted read inside the minimum hit and none missed,
 and gives the oldest such hit; with no counted read inside the minimum it says so and draws no conclusion.
 
@@ -412,7 +414,7 @@ The report has a table per scenario (breakpoints, planned and actual time, hours
 cached, written and output tokens, estimated cost with its price tier) and states what was measured and what it
 implies for warm-up, derived from the records. A conclusion needs its controls: that a read extends an entry (S2,
 and the B arms of S3 and S4) is stated only when, at an end point, both arms have a recorded, billed original write
-of the tested prefix, no request of either arm was sent again after an interrupted attempt (a lost request may have
+of the tested prefix that reached its breakpoint, no request of either arm was sent again after an interrupted attempt (a lost request may have
 read or rewritten an entry), the trial's read at 11 h read its whole entry (without writing the entry again), its terminal read
 read its whole entry at an age range entirely past the minimum TTL, and its control's terminal read missed at an
 actual age at or up to 0.25 h before the trial's hit across both age ranges (a control that missed later fits one
@@ -434,7 +436,7 @@ request, a missing or failed control, ages too far apart, a miss a full TTL afte
 and the extension as inconclusive, since an entry that simply lives longer than the minimum
 gives the same hits. S5 pairs each prewarm read with the S1 55k read of the same planned delay (1, 11, 12.5 and
 14 h) and shows both actual delays. A pair counts only when both reads succeeded, both original writes (the prewarm
-and the S1 write) were recorded as billed, and neither probe was sent again after an interrupted attempt. A hit of the
+and the S1 write) were recorded as billed and reached their breakpoints, and neither probe was sent again after an interrupted attempt. A hit of the
 whole entry and a miss count as a difference only when the entry that hit was at least as old as the one that missed
 across both age ranges; when the entry
 that hit was younger, one shared lifetime between the two ages explains both and the pair is inconclusive. Two
@@ -443,10 +445,11 @@ ranges; further
 apart, the pair keeps its line and is not counted (an entry may have lived past the younger age and not the older).
 "Did not match" needs a counted difference, "matched" needs all four pairs counted and agreeing, and anything else
 is reported as inconclusive. For the S5-live prewarm the report reads what it met from its own usage and the observed
-write before it: on a live entry (a read of the whole entry, no write), part of the entry, which says nothing about a whole
-live entry, or (possibly) past the documented minimum a new write that says nothing about a live entry, or within the
+write before it (one that reached its breakpoint): on a live entry (a read of the whole entry, no write), part of the entry, which says nothing about a whole
+live entry, a write that stopped short of its breakpoint, which does not show that it wrote the entry again, or (possibly) past the documented minimum a new write that says nothing about a live entry, or within the
 minimum an entry that was gone. S6 gives each tail's usage and cost, says when a tail neither read nor wrote the cache,
-and makes no claim about the prefix being billed again when no earlier write of it was observed, or when a request of
+and makes no claim about the prefix being billed again when no earlier write of it that reached its breakpoint was
+observed, or when a request of
 the probe was replayed after an interrupted attempt or failed after it may have reached the provider at or before
 that tail (the entry it read may come from the lost write); a tail that missed and wrote the prefix past the
 documented 12 h minimum is reported as a possibly expired prefix, not as a write caused by the tail, and one that

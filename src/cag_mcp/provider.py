@@ -28,6 +28,10 @@ TTL_SECONDS = {"30m": 30 * 60, "12h": 12 * 3600}
 LONG_PROMPT_THRESHOLD = 272_000
 LONG_PROMPT_MULTIPLIERS = (2.0, 1.5)
 MIN_CACHEABLE_TOKENS = 1024
+# What a request's framing (roles, separators, anything the provider adds after the last cache breakpoint) and a cache
+# that stops short of the breakpoint by less than one block may add to its uncached input: a cautious choice of this
+# project, not a provider fact (see tail_token_bound).
+TAIL_SLACK_TOKENS = 256
 EMBEDDING_MODEL = "text-embedding-3-small"
 # USD per 1M tokens, from the text-embedding-3-small model page (checked 2026-11-28).
 EMBEDDING_PRICES = {"text-embedding-3-small": 0.02}
@@ -143,6 +147,15 @@ def blocks_of(request: dict[str, Any]) -> list[dict[str, Any]]:
 
 def request_bytes(request: dict[str, Any]) -> int:
     return sum(len(b["text"].encode()) for b in blocks_of(request))
+
+
+def tail_token_bound(tail: list[str], structured: bool) -> int:
+    """The most uncached input tokens (input less cached and written) a request with these `tail` messages after its
+    last cache breakpoint can report when it read or wrote everything up to that breakpoint: the bytes of the tail and,
+    for a structured answer, of its schema (wherever the provider puts it), as a token is at least one byte, plus
+    TAIL_SLACK_TOKENS. More uncached input than this shows that part of the prefix was neither read nor written."""
+    text = "".join(tail) + (json.dumps(ANSWER_SCHEMA) if structured else "")
+    return len(text.encode()) + TAIL_SLACK_TOKENS
 
 
 def redact(message: str, *secrets: str | None) -> str:

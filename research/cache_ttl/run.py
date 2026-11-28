@@ -47,6 +47,7 @@ GUARD_BYTES_PER_TOKEN = 3.0
 EARLY_READ_H, EXTENSION_ENDS = 11, (13, 23)  # the extension trials: a read at 11 h, then one terminal read
 # A trial and its control are compared only when their terminal reads ran at actual ages this close.
 COMPARABLE_H = 0.25
+CANARY_TS = (1, 6, 12.5, 18)  # the planned hours of the S3 and S4 A pairs
 SCENARIOS = {
     "S1": "Lifetime without reads: write, one read after a delay; prefix sizes 5k, 55k and 220k tokens",
     "S2": "Does a read extend a 12h entry: write, read at 11 h, then at 13 h and 23 h (one trial per end point, each "
@@ -127,7 +128,7 @@ def plan() -> list[dict[str, Any]]:
                 add(sid, p, 0, "write", long)
             return short, long
 
-        for t in (1, 6, 12.5, 18):
+        for t in CANARY_TS:
             p = f"{sid}A-{t:g}h"
             short, long = write_pair(p)
             add(sid, p, t, "read", short)
@@ -448,7 +449,9 @@ class Runner:
                     "actual_utc": _iso(actual),
                     "actual_ts": actual,
                     "hours_after_start": round((actual - state["start"]) / H, 4),
-                    "hours_after_write": round((actual - write_ts) / H, 4),
+                    # rounded for display only: the report compares ages from write_ts and actual_ts
+                    "hours_after_write": None if write_ts is None else round((actual - write_ts) / H, 4),
+                    "write_ts": write_ts,
                     "attempt": attempt,
                     "replica": i,
                     "replicas": step["n"],
@@ -466,15 +469,16 @@ class Runner:
         return 0
 
 
-def _write_time(records: list[dict[str, Any]], step: dict[str, Any], now: float) -> float:
-    """When the entry this step reads was written: the latest earlier request of the probe that billed a write of
-    the same prefix (a read that missed writes the entry again), else of any prefix of the probe (S4 never writes
-    the short prefix on its own), else now."""
+def _write_time(records: list[dict[str, Any]], step: dict[str, Any], now: float) -> float | None:
+    """When the entry this step reads was written: now for a step that writes, else the latest earlier request of
+    the probe that billed a write of the same prefix (a read that missed writes the entry again), else of any prefix
+    of the probe (S4 never writes the short prefix on its own), else None: no write was observed (it failed, or its
+    response carried no usage), so the age of what this step reads is unknown."""
     writes = [r for r in records if r["probe"] == step["probe"] and r.get("usage", {}).get("written")]
     same = [r for r in writes if r["prefix_key"] == prefix_key(step)]
-    if step["action"] in ("write", "prewarm", "parallel") or not writes:
+    if step["action"] in ("write", "prewarm", "parallel"):
         return now
-    return max(r["actual_ts"] for r in (same or writes))
+    return max(r["actual_ts"] for r in (same or writes)) if writes else None
 
 
 def _iso(ts: float) -> str:
@@ -491,8 +495,20 @@ def _hit(r: dict[str, Any]) -> str:
     return ("read" if u["cached"] else "no read") + (", write" if u["written"] else "")
 
 
+def _age(r: dict[str, Any]) -> float | None:
+    """Hours from the observed write of the entry `r` reads to `r`, unrounded; None when no write was observed."""
+    if "write_ts" not in r:  # a hand-built row without timestamps
+        return r["hours_after_write"]
+    return None if r["write_ts"] is None else (r["actual_ts"] - r["write_ts"]) / H
+
+
+def _h(r: dict[str, Any]) -> str:
+    """The rounded age for display."""
+    return "an unknown age (no write observed)" if r["hours_after_write"] is None else f"{r['hours_after_write']:g} h"
+
+
 def _hours(rows: list[dict[str, Any]]) -> str:
-    return ", ".join(f"{r['hours_after_write']:g} h" for r in rows) or "none"
+    return ", ".join(_h(r) for r in rows) or "none"
 
 
 def _ttl_hours(ttl: str) -> float:
@@ -503,12 +519,22 @@ def _rows(records: list[dict[str, Any]], **match: Any) -> list[dict[str, Any]]:
     return [r for r in records if "error" not in r and all(r.get(k) == v for k, v in match.items())]
 
 
-def _lifetime(reads: list[dict[str, Any]], ttl: str, label: str) -> list[str]:
+def _lifetime(reads: list[dict[str, Any]], ttl: str, label: str, rows: list[dict[str, Any]]) -> list[str]:
+    """Lifetime claims from `reads` whose original write was observed and whose probe (in `rows`) was never sent
+    again after an interrupted attempt: a lost request may have written or read the entry."""
+    replayed = {r["probe"] for r in rows if r.get("retry")}
+    excluded = [r for r in reads if _age(r) is None or r["probe"] in replayed]
+    reads = [r for r in reads if r not in excluded]
     hit = [r for r in reads if r["usage"]["cached"]]
     miss = [r for r in reads if not r["usage"]["cached"]]
     out = [f"{label}: reads that hit at {_hours(hit)} after the write; reads that missed at {_hours(miss)}."]
-    early = [r for r in miss if r["hours_after_write"] < _ttl_hours(ttl)]
-    late = [r for r in hit if r["hours_after_write"] >= _ttl_hours(ttl)]
+    if excluded:
+        out.append(
+            f"{label}: {len(excluded)} reads ({', '.join(r['probe'] for r in excluded)}) are left out of the lifetime: "
+            "their original write was not observed or their probe was sent again after an interrupted attempt."
+        )
+    early = [r for r in miss if _age(r) < _ttl_hours(ttl)]
+    late = [r for r in hit if _age(r) >= _ttl_hours(ttl)]
     if early:
         out.append(
             f"A read missed before the documented {ttl} minimum ({_hours(early)}): entries can die early, so "
@@ -563,11 +589,11 @@ def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tup
         return "unknown", f"{at}: no billed write of the tested prefix was recorded for the trial."
     if e["usage"]["written"] and e["prefix_key"] == t["prefix_key"]:
         return "unknown", f"{at}: the {what} wrote the entry again; the terminal read does not see the original write."
-    seen = f"after the {what} [{_hit(e)}] the terminal read at {t['hours_after_write']:g} h was [{_hit(t)}]"
-    if t["hours_after_write"] < ttl:
+    seen = f"after the {what} [{_hit(e)}] the terminal read at {_h(t)} was [{_hit(t)}]"
+    if _age(t) < ttl:
         return "unknown", f"{at}: {seen}, within the minimum TTL."
     if not _full_hit(t):
-        if t["hours_after_write"] - e["hours_after_write"] < ttl:
+        if _age(t) - _age(e) < ttl:
             return "gone", f"{at}: {seen}: the entry was gone less than the minimum TTL after the read."
         return "unknown", f"{at}: {seen}, a full minimum TTL after the read: consistent with and without extension."
     if not ctl:
@@ -575,8 +601,8 @@ def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tup
     c = ctl[0]
     if not _wrote(control, c):
         return "unknown", f"{at}: {seen}; no billed write of the tested prefix was recorded for the control."
-    seen += f"; the control without the {what} was [{_hit(c)}] at {c['hours_after_write']:g} h"
-    gap = t["hours_after_write"] - c["hours_after_write"]  # how much older the trial's hit was than the control
+    seen += f"; the control without the {what} was [{_hit(c)}] at {_h(c)}"
+    gap = _age(t) - _age(c)  # how much older the trial's hit was than the control, unrounded
     if _full_hit(c):
         if abs(gap) > COMPARABLE_H:
             return "unknown", f"{at}: {seen}: more than {COMPARABLE_H:g} h apart, not comparable."
@@ -627,32 +653,53 @@ def _trial_reads(records: list[dict[str, Any]], trial: str, control: str) -> dic
 def _arms(records: list[dict[str, Any]], sid: str) -> list[str]:
     out = []
     agree = []
-    probes = {r["probe"]: r["hours_after_write"] for r in records if r["probe"].startswith(f"{sid}A-")}
-    for probe in sorted(probes, key=lambda p: float(p.split("-")[1].removesuffix("h"))):
-        reads = _rows(records, probe=probe, action="read")
+    for t in CANARY_TS:
+        probe = f"{sid}A-{t:g}h"
+        rows = [r for r in records if r["probe"] == probe]
+        reads = _rows(rows, action="read")
         short = [r for r in reads if "+" not in r["prefix_key"]]
         long = [r for r in reads if "+" in r["prefix_key"]]
-        if short and long:
-            s, lg = short[0], long[0]
-            same = _full_hit(s) == _full_hit(lg)  # the long entry lives only if its whole prefix was read
+        if not (short and long):
+            out.append(f"A, planned {t:g} h: no pair (a read failed or did not run).")
+            continue
+        s, lg = short[0], long[0]
+        same = _full_hit(s) == _full_hit(lg)  # the long entry lives only if its whole prefix was read
+        why = (
+            "a request of the probe was sent again after an interrupted attempt"
+            if any(r.get("retry") for r in rows)
+            else "no billed original write was recorded"
+            if not (_wrote(rows, lg) and (sid == "S4" or _wrote(rows, s)))  # S4 never writes the short prefix alone
+            else None
+        )
+        if why is None:
             agree.append(same)
-            out.append(
-                f"A, T = {lg['hours_after_write']:g} h: short [{_hit(s)}, cached {s['usage']['cached']:,} of "
-                f"{s['usage']['input']:,}], long [{_hit(lg)}, cached {lg['usage']['cached']:,} of "
-                f"{lg['usage']['input']:,}]: {'agree' if same else 'disagree'}."
-            )
-    if agree:
         out.append(
-            "A: the short canary agreed with the long prefix at every T, so a small request could stand in for "
-            "checking a large entry."
-            if all(agree)
-            else "A: the canary disagreed at least once, so a short request cannot tell whether the long entry lives."
+            f"A, planned {t:g} h, at {_h(lg)}: short [{_hit(s)}, cached {s['usage']['cached']:,} of "
+            f"{s['usage']['input']:,}], long [{_hit(lg)}, cached {lg['usage']['cached']:,} of "
+            f"{lg['usage']['input']:,}]: {'agree' if same else 'disagree'}"
+            + (f" (not counted: {why})." if why else ".")
+        )
+    counted = f"{len(agree)} of {len(CANARY_TS)} scheduled pairs are complete and valid"
+    if not all(agree):
+        out.append(
+            f"A: {counted}; the canary disagreed at least once, so a short request cannot tell whether the "
+            "long entry lives."
+        )
+    elif len(agree) == len(CANARY_TS):
+        out.append(
+            f"A: {counted}; the short canary agreed with the long prefix at every T, so a small request could "
+            "stand in for checking a large entry."
+        )
+    else:
+        out.append(
+            f"A: {counted}; the canary agreed at each of them, but with pairs missing this is insufficient data "
+            "for a stand-in."
         )
     for end in EXTENSION_ENDS:
         for probe in (f"{sid}B-{end}h", f"{sid}B-ctl-{end}h"):
             for r in _rows(records, probe=probe, action="read"):
                 kind = "long" if "+" in r["prefix_key"] else "short"
-                out.append(f"B: {kind} read at {r['hours_after_write']:g} h after the write ({probe}): {_hit(r)}.")
+                out.append(f"B: {kind} read at {_h(r)} after the write ({probe}): {_hit(r)}.")
     trials = _trial_reads(records, f"{sid}B", f"{sid}B-ctl")
     out += ["B: " + line for line in _extension("short read at 11 h", trials)]
     return out
@@ -669,13 +716,9 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
     if scenario == "S1":
         for size in sorted({r["prefix_tokens"] for r in ok}):
             reads = [r for r in ok if r["prefix_tokens"] == size and r["action"] == "read"]
-            out += _lifetime(reads, "12h", f"~{size:,} tokens")
+            out += _lifetime(reads, "12h", f"~{size:,} tokens", rows)
     elif scenario == "S2":
-        out += [
-            f"read at {r['hours_after_write']:g} h after the write ({r['probe']}): {_hit(r)}."
-            for r in ok
-            if r["action"] == "read"
-        ]
+        out += [f"read at {_h(r)} after the write ({r['probe']}): {_hit(r)}." for r in ok if r["action"] == "read"]
         out += _extension("read at 11 h", _trial_reads(rows, "S2", "S2-ctl"))
     elif scenario in ("S3", "S4"):
         out += _arms(rows, scenario)
@@ -687,7 +730,7 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
                     f"output {r['usage']['output']:,}, cost ${r['cost_usd']:.6f}."
                 )
             elif r["action"] == "read":
-                out.append(f"{r['probe']} read at {r['hours_after_write']:g} h after the prewarm or write: {_hit(r)}.")
+                out.append(f"{r['probe']} read at {_h(r)} after the prewarm or write: {_hit(r)}.")
         # Pairs by planned delay (the probe name's suffix), so live timing jitter keeps them; actual delays shown.
         control = {
             r["probe"].rsplit("-", 1)[1]: r
@@ -701,8 +744,8 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
         ]
         for pw, c in pairs:
             out.append(
-                f"planned {pw['probe'].rsplit('-', 1)[1]}: prewarmed entry read at {pw['hours_after_write']:g} h "
-                f"[{_hit(pw)}], normal write (S1, 55k) read at {c['hours_after_write']:g} h [{_hit(c)}]."
+                f"planned {pw['probe'].rsplit('-', 1)[1]}: prewarmed entry read at {_h(pw)} "
+                f"[{_hit(pw)}], normal write (S1, 55k) read at {_h(c)} [{_hit(c)}]."
             )
         if pairs:
             same = all(bool(pw["usage"]["cached"]) == bool(c["usage"]["cached"]) for pw, c in pairs)
@@ -717,7 +760,7 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
             if r["action"] == "tail":
                 u = r["usage"]
                 out.append(
-                    f"tail at {r['hours_after_write']:g} h: cached {u['cached']:,}, written {u['written']:,}, "
+                    f"tail at {_h(r)}: cached {u['cached']:,}, written {u['written']:,}, "
                     f"uncached {r['uncached']:,}: "
                     + (
                         "the prefix was not billed again as a write and the tail was billed as ordinary input."
@@ -756,7 +799,7 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
     elif scenario == "S8":
         reads = [r for r in ok if r["action"] == "read" and r["ttl"] == "30m"]
         if reads:
-            out += _lifetime(reads, "30m", "30m tier, ~5,000 tokens")
+            out += _lifetime(reads, "30m", "30m tier, ~5,000 tokens", rows)
         for r in ok:
             if r["probe"] == "S8-long":
                 tier = "long-prompt tier" if r.get("tier") == "long" else "standard tier"
@@ -806,9 +849,10 @@ def write_report(run_dir: Path, state: dict[str, Any]) -> Path:
             cost = f"{r['cost_usd']:.6f}" if r.get("cost_usd") is not None else "n/a"
             cost += " (long tier)" if r.get("tier") == "long" else ""
             cost += " (estimate: billing unknown)" if r.get("cost_estimated") else ""
+            age = "n/a" if r["hours_after_write"] is None else f"{r['hours_after_write']:g}"
             text += (
                 f"| {r['probe']} | {r['action']} | {r['ttl']} | {r.get('breakpoints', '')} | {r['planned_utc']} | "
-                f"{r['actual_utc']} | {r['hours_after_write']:g} | {_hit(r)} | {u.get('input', '')} | "
+                f"{r['actual_utc']} | {age} | {_hit(r)} | {u.get('input', '')} | "
                 f"{u.get('cached', '')} | {u.get('written', '')} | {u.get('output', '')} | {cost} |\n"
             )
         text += (

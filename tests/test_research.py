@@ -195,7 +195,12 @@ def test_s3_and_s4_put_the_cache_boundaries_where_each_arm_needs_them(tmp_path: 
     report = (tmp_path / "run" / "REPORT.md").read_text()
     for arm in ("S3", "S4"):
         section = report.split(f"## {arm}")[1].split("## ")[0]
-        assert "A, T = 1 h" in section and "B: short read at 11 h" in section and "B: long read at 13 h" in section
+        assert (
+            "A, planned 1 h, at 1 h: short [" in section
+            and "4 of 4 scheduled pairs" in section
+            and "B: short read at 11 h" in section
+            and "B: long read at 13 h" in section
+        )
 
 
 def test_the_guard_counts_the_tail_the_output_cap_and_the_long_tier(tmp_path: Path):
@@ -386,14 +391,59 @@ def test_a_control_miss_counts_only_at_or_before_the_trials_hit_and_after_record
         assert "sent again after an interrupted attempt" in text and "A read extends" not in text
 
 
+def canary(t: float, short: dict, long: dict, sid: str = "S3") -> list[dict]:
+    """One A pair of S3: both original writes, then the short and the long read at `t`."""
+    p = f"{sid}A-{t:g}h"
+    key = f"{p}+{p}+"
+    return [
+        rec(p, "write", 0, written=5_000, tokens=5_000, planned=0),
+        rec(p, "write", 0, written=50_000, prefix_key=key, planned=0),
+        rec(p, "read", t, tokens=5_000, planned=t, **short),
+        rec(p, "read", t, prefix_key=key, planned=t, **long),
+    ]
+
+
+def pair_line(lines: list[str], t: float) -> str:
+    return next(line for line in lines if line.startswith(f"A, planned {t:g} h"))
+
+
 def test_the_canary_agrees_only_with_a_hit_on_the_whole_long_entry():
-    short = rec("S3A-6h", "read", 6, cached=5_000, tokens=5_000)
-    long = rec("S3A-6h", "read", 6, cached=5_000, written=50_000, prefix_key="S3A-6h+S3A-6h+")
-    lines = research.implications("S3", [short, long])
-    assert "short [read, cached 5,000 of 5,000], long [read, write, cached 5,000 of 55,000]: disagree." in lines[0]
+    rows = canary(6, {"cached": 5_000}, {"cached": 5_000, "written": 50_000})
+    lines = research.implications("S3", rows)
+    assert pair_line(lines, 6).endswith(
+        "short [read, cached 5,000 of 5,000], long [read, write, cached 5,000 of 55,000]: disagree."
+    )
     assert any("the canary disagreed" in line for line in lines)
-    long |= {"usage": long["usage"] | {"cached": 54_000, "written": 0}}
-    assert research.implications("S3", [short, long])[0].endswith(": agree.")
+    rows[-1]["usage"] |= {"cached": 54_000, "written": 0}
+    assert pair_line(research.implications("S3", rows), 6).endswith(": agree.")
+
+
+def test_an_incomplete_canary_comparison_is_no_stand_in():
+    hit, long_hit = {"cached": 5_000}, {"cached": 54_000}
+    failed = [
+        rec(f"S3A-{t:g}h", "read", t, planned=t, error="timeout", prefix_key=key)
+        for t in (6, 12.5, 18)
+        for key in (f"S3A-{t:g}h", f"S3A-{t:g}h+S3A-{t:g}h+")
+    ]
+    lines = research.implications("S3", canary(1, hit, long_hit) + failed)
+    assert pair_line(lines, 1).endswith(
+        "short [read, cached 5,000 of 5,000], long [read, cached 54,000 of 55,000]: agree."
+    )
+    assert pair_line(lines, 6) == "A, planned 6 h: no pair (a read failed or did not run)."
+    assert any("1 of 4 scheduled pairs are complete and valid" in x and "insufficient data" in x for x in lines)
+    assert not any("stand in for" in line for line in lines)
+    complete = [r for t in research.CANARY_TS for r in canary(t, hit, long_hit)]
+    lines = research.implications("S3", complete)
+    assert any("4 of 4 scheduled pairs" in x and "could stand in for checking a large entry" in x for x in lines)
+    # A replayed probe, or one without its original write, keeps its tokens in the report but is not counted.
+    for broken, why in (
+        ([r | {"retry": True} if r["probe"] == "S3A-18h" else r for r in complete], "interrupted attempt"),
+        ([r for r in complete if not (r["probe"] == "S3A-18h" and r["action"] == "write")], "no billed original"),
+    ):
+        lines = research.implications("S3", broken)
+        assert "cached 54,000 of 55,000]: agree (not counted: " in pair_line(lines, 18) and why in pair_line(lines, 18)
+        assert any("3 of 4 scheduled pairs" in x and "insufficient data" in x for x in lines)
+        assert not any("stand in for" in line for line in lines)
 
 
 def test_a_long_read_that_hit_only_its_short_start_is_no_long_prefix_hit():
@@ -465,6 +515,49 @@ def test_a_13_1h_lifetime_with_a_control_read_later_than_the_trial_is_no_extensi
     text = section((tmp_path / "run" / "REPORT.md").read_text(), "S2")
     assert "terminal read at 13 h was [read]" in text and "control without the read at 11 h was [no read" in text
     assert "at 13.2 h" in text and "A read extends" not in text and "extends_ttl = true" not in text
+
+
+def test_a_control_that_missed_a_fraction_of_a_second_after_the_trials_hit_is_no_extension(tmp_path: Path, monkeypatch):
+    # Entries live 13 h and 0.08 s; the control's terminal read goes out 0.1 s after the trial's: both ages round to
+    # 13.0 h, but the control is the older one, so one natural lifetime explains both.
+    r = natural_lifetime_runner(tmp_path / "run", monkeypatch, 13 + 0.08 / research.H, read_extends=False)
+    request = research.Runner.request
+
+    def late_control(self, run_id, step):
+        if step["probe"] == "S2-ctl-13h" and step["action"] == "read":
+            r.clock.now += 0.1
+        return request(self, run_id, step)
+
+    monkeypatch.setattr(research.Runner, "request", late_control)
+    assert r.run({"S2"}) == 0
+    text = section((tmp_path / "run" / "REPORT.md").read_text(), "S2")
+    assert "terminal read at 13 h was [read]" in text and "control without the read at 11 h was [no read" in text
+    assert "counts only at the trial's age" in text and "A read extends" not in text
+
+
+def test_a_read_after_a_write_without_usage_has_no_age_and_no_lifetime_claim(tmp_path: Path, monkeypatch):
+    run_dir = tmp_path / "run"
+    r, _ = runner(run_dir)
+    call = research.Runner.call
+
+    def lost_write(self, req, estimate):  # the 5k write at 0.5 h answers without usage; the fake never caches it
+        if req["prompt_cache_key"].endswith("-S1-5k-0.5h") and self.clock() == START:
+            with self._lock:
+                self.spent += estimate
+            return {"error": "the response carries no usage", "cost_usd": estimate, "cost_estimated": True}
+        return call(self, req, estimate)
+
+    monkeypatch.setattr(research.Runner, "call", lost_write)
+    assert r.run({"S1"}) == 0
+    read = next(x for x in records(run_dir) if x["probe"] == "S1-5k-0.5h" and x["action"] == "read")
+    assert read["usage"]["written"] and not read["usage"]["cached"]  # a cold miss that wrote the entry
+    assert read["hours_after_write"] is None and read["write_ts"] is None
+    s1 = section((run_dir / "REPORT.md").read_text(), "S1")
+    assert "| S1-5k-0.5h | read | 12h |" in s1 and "| n/a | no read, write |" in s1  # the row stays
+    assert "(estimate: billing unknown)" in s1  # and so does the lost write's charge
+    assert "1 reads (S1-5k-0.5h) are left out of the lifetime" in s1
+    five_k = s1.split("~5,000 tokens: reads that hit")[1].split("~55,000 tokens")[0]
+    assert "die early" not in five_k and "No read missed before the documented 12h minimum" in five_k
 
 
 class Crash(Exception):

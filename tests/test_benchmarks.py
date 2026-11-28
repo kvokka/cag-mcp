@@ -4,12 +4,17 @@ import hashlib
 import importlib.util
 import json
 import shutil
+import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "tests/fixtures/bench"
 spec = importlib.util.spec_from_file_location("bench_run", ROOT / "benchmarks/run.py")
 bench = importlib.util.module_from_spec(spec)
+sys.modules["bench_run"] = bench  # dataclasses and typing look the module up while it executes
 spec.loader.exec_module(bench)
 
 
@@ -56,18 +61,231 @@ def test_benchmark_dry_run_on_fixture_corpus(tmp_path: Path):
     assert nocache["tokens"]["cached"] == 0 and nocache["tokens"]["written"] == 0
     assert "embedding" in [r for r in rows if r["system"].startswith("naive")][0]["tokens"]
 
+    naive = [r for r in rows if r["system"].startswith("naive")]
+    assert all(r["tokens"]["embedding"] > 0 and r["embedding_cost_usd"] > 0 for r in naive)
+    assert all(r["cost_usd"] > r["embedding_cost_usd"] for r in naive)  # the answer plus its embeddings
+
     overlay = [json.loads(line) for line in (out / "overlay.jsonl").read_text().splitlines()]
     assert sorted({r["level"] for r in overlay}) == list(bench.OVERLAY_LEVELS)
+    assert all("error" not in r for r in overlay)
     by_level = {r["level"]: r for r in overlay if r["edit"] == "e1"}
     assert by_level[0]["overlay_bytes"] == 0 and by_level[50]["overlay_bytes"] > 0
-    assert by_level[50]["changed_percent"] >= 50
-    assert by_level[5]["line_overlap"] is True  # the changed fact is answered from the overlay
+    for level, r in by_level.items():  # the fixture really reaches every target level
+        assert level <= r["changed_percent"] <= level + 2, (level, r["changed_percent"])
+    # Every level answers from the snapshot the measured questions built; its cache is read, never rewritten.
+    assert len({r["snapshot"] for r in overlay}) == 1
+    assert all(r["tokens"]["cached"] > 0 and r["tokens"]["written"] == 0 for r in overlay)
+    assert all(r["line_overlap"] for r in overlay)  # the changed facts are answered from the overlay
 
     report = (out / "REPORT.md").read_text()
     assert "DRY RUN" in report and "| Corpus commit |" in report and "| Claude Code |" in report
     assert "naive vector baseline (gpt-6-luna)" in report and "Overlay degradation" in report
     assert "(orig / adj)" in report and "Golden-set corrections" in report
     assert ("accuracy.png" in report) == (out / "accuracy.png").is_file()
+    assert "Warm-up" not in (out / "overlay.jsonl").read_text()
+
+
+def test_overlay_run_makes_no_warm_up_call(tmp_path: Path):
+    edits = bench.load_jsonl(FIXTURE / "edits.jsonl")
+    client = bench.BenchClient()
+    rows = bench.run_overlay(tmp_path, FIXTURE / "corpus", ["**/*.md"], edits, tmp_path, client, "")
+    assert len(client.calls) == len(rows) == len(bench.OVERLAY_LEVELS) * len(edits)  # one call per question
+    level0 = [r for r in rows if r["level"] == 0]
+    assert level0[0]["tokens"]["written"] > 0 and level0[1]["tokens"]["cached"] > 0  # measured traffic wrote it
+    assert len({r["snapshot"] for r in rows}) == 1
+
+
+def test_edits_and_padding_stay_inside_the_selected_copy(tmp_path: Path):
+    corpus = tmp_path / "corpus"
+    shutil.copytree(FIXTURE / "corpus", corpus)
+    outside = tmp_path / "outside.md"
+    outside.write_text("Widget requires Python 3.12 or newer.\n")
+    (corpus / "docs" / "link.md").symlink_to(outside)
+    (corpus / "linked").symlink_to(tmp_path, target_is_directory=True)
+    before, outside_before = tree_hash(corpus), outside.read_text()
+
+    work = tmp_path / "work"
+    work.mkdir()
+    root = bench.copy_corpus(corpus, work, ["**/*.md"])
+    assert not any(p.is_symlink() for p in root.rglob("*")) and not (root / "docs/link.md").exists()
+    files = bench.select(root, ("**/*.md",), (), False).files
+    edit = {"id": "x", "old": "Widget requires Python 3.12 or newer.", "new": "changed"}
+    for bad in (str(outside), "../outside.md", "docs/../../outside.md", "docs/link.md", "linked/outside.md"):
+        with pytest.raises(SystemExit, match="not a selected regular file"):
+            bench.apply_edits(root, files, [edit | {"path": bad}], 5)
+    new = bench.apply_edits(root, files, [edit | {"path": "docs/install.md"}], 50)
+    assert set(new) == set(files) and "changed" in (root / "docs/install.md").read_text()
+    assert bench.changed_bytes(files, new) >= sum(len(t.encode()) for t in files.values()) / 2
+    assert tree_hash(corpus) == before and outside.read_text() == outside_before
+
+
+ENVELOPE = {
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "duration_ms": 8123,
+    "duration_api_ms": 7012,
+    "num_turns": 3,
+    "result": "Widget requires Python 3.12 or newer, see docs/install.md.",
+    "session_id": "0b9c6f0e-2d1c-4f7e-9d43-0f6f2b8f1e11",
+    "total_cost_usd": 0.0123,
+    "usage": {
+        "input_tokens": 12,
+        "cache_creation_input_tokens": 3456,
+        "cache_read_input_tokens": 7890,
+        "output_tokens": 210,
+    },
+    "permission_denials": [],
+}
+
+
+class FakeRun:
+    """Stands in for subprocess.run inside benchmarks/run.py and records each call."""
+
+    def __init__(self, *outputs):
+        self.outputs, self.calls = list(outputs), []
+
+    def __call__(self, args, **kw):
+        self.calls.append((args, kw))
+        code, stdout, stderr = self.outputs.pop(0)
+        return subprocess.CompletedProcess(args, code, stdout=stdout, stderr=stderr)
+
+
+def _systems(tmp_path: Path) -> "bench.Systems":
+    work = tmp_path / "work"
+    work.mkdir()
+    root = bench.copy_corpus(FIXTURE / "corpus", work, ["**/*.md"])
+    return bench.Systems(work, root, ["**/*.md"], bench.BenchClient(), bench.real_claude, "")
+
+
+def test_claude_runs_read_only_and_both_callers_read_structured_output(tmp_path: Path, monkeypatch):
+    sys_ = _systems(tmp_path)
+    answer = {
+        "answer": "Python 3.12 or newer.",
+        "answered": True,
+        "citations": [{"path": "docs/install.md", "quote": "Widget requires Python 3.12 or newer."}],
+    }
+    verdict = {"correct": True, "reasoning": "the cited line states it"}
+    run = FakeRun(
+        (0, json.dumps(ENVELOPE | {"structured_output": answer}), ""),
+        (0, json.dumps(ENVELOPE | {"structured_output": verdict, "result": "Correct."}), ""),
+    )
+    monkeypatch.setattr(bench.subprocess, "run", run)
+
+    r = sys_.ask("grep:haiku", "Which Python version does Widget require?")
+    assert r["citations"][0]["verified"] is True and r["citations"][0]["start"] == 4
+    assert r["tokens"] == {"uncached": 12, "cached": 7890, "written": 3456, "output": 210}
+    assert r["cost_usd"] == 0.0123
+    q = {"id": "q", "type": "direct", "question": "?", "expected": []}
+    assert bench.judge(bench.real_claude, sys_.corpus, sys_.files, q, r) == verdict
+
+    for (args, kw), model in zip(run.calls, ("claude-haiku-5-5", "claude-opus-5-5"), strict=True):
+        assert args[:4] == ["claude", "-p", "--model", model]
+        flag = {a: args[i + 1] for i, a in enumerate(args[:-1]) if a.startswith("--")}
+        assert flag["--tools"] == "Read,Grep,Glob" and flag["--permission-mode"] == "dontAsk"
+        assert flag["--output-format"] == "json" and "--strict-mcp-config" in args
+        assert flag["--disallowedTools"] == "mcp__*" and "--allowedTools" not in args
+        json.loads(flag["--json-schema"])
+        assert kw["cwd"] == sys_.corpus and kw["input"].strip()  # the prompt goes on stdin, the copy is the cwd
+    assert '"correct"' in dict(zip(run.calls[1][0], run.calls[1][0][1:], strict=False))["--json-schema"]
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        (1, "", "Error: unknown option"),
+        (0, "not json", ""),
+        (0, json.dumps(ENVELOPE | {"is_error": True, "result": "Not logged in"}), ""),
+        (0, json.dumps(ENVELOPE | {"subtype": "error_max_turns"}), ""),
+        (0, json.dumps(ENVELOPE), ""),  # no structured_output
+        (0, json.dumps(ENVELOPE | {"structured_output": {"correct": "yes"}}), ""),
+    ],
+)
+def test_claude_failures_are_errors_not_verdicts(tmp_path: Path, monkeypatch, output):
+    sys_ = _systems(tmp_path)
+    monkeypatch.setattr(bench.subprocess, "run", FakeRun(output))
+    q = {"id": "q", "type": "direct", "question": "?", "expected": []}
+    with pytest.raises(bench.ClaudeError):
+        bench.judge(bench.real_claude, sys_.corpus, sys_.files, q, {"answer": "a", "citations": []})
+
+
+class StubSystems:
+    """Fixed answers per system, for adjudication tests."""
+
+    def __init__(self, files, answers, corpus):
+        self.files, self.answers, self.corpus, self.key = files, answers, corpus, ""
+
+    def ask(self, system, question):
+        answer = self.answers[system]
+        if isinstance(answer, Exception):
+            raise answer
+        return dict(answer)
+
+
+def test_correcting_an_unanswered_question_rescores_every_system(tmp_path: Path):
+    files = {"docs/k8s.md": "Intro.\nWidget ships a Kubernetes operator.\n"}
+    cite = {
+        "path": "docs/k8s.md",
+        "quote": "Widget ships a Kubernetes operator.",
+        "verified": True,
+        "start": 2,
+        "end": 2,
+    }
+    answers = {
+        "a": {"answer": "Yes.", "answered": True, "citations": [cite]},
+        "b": {"answer": "Not in the docs.", "answered": False, "citations": []},
+        "c": {"answer": "Yes.", "answered": True, "citations": [cite]},
+        "broken": RuntimeError("provider down"),
+    }
+    judged = []
+
+    def claude(args, cwd, prompt):
+        judged.append(prompt)
+        return bench._envelope({"correct": True, "reasoning": "the operator is documented"})
+
+    q = {"id": "q4", "type": "unanswered", "question": "Kubernetes operator?", "expected": []}
+    rows = bench.run_questions(StubSystems(files, answers, tmp_path), list(answers), [q], tmp_path, claude)
+    by = {r["system"]: r for r in rows}
+    assert by["b"]["original"]["line_overlap"] is True and by["b"]["adjudicated"]["line_overlap"] is False
+    assert by["c"]["original"]["line_overlap"] is False and by["c"]["adjudicated"]["line_overlap"] is True
+    assert by["a"]["adjudicated"]["line_overlap"] is True
+    assert "error" in by["broken"] and by["broken"]["adjudicated"]["line_overlap"] is False
+    assert "judge" not in by["broken"] and "judge" not in by["b"]  # only answered mismatches are judged
+    corrections = bench.load_jsonl(tmp_path / "adjudication.jsonl")
+    assert len(corrections) == 1 and corrections[0]["system"] == "a" and corrections[0]["note"]
+
+
+def test_a_failed_judge_is_recorded_and_changes_nothing(tmp_path: Path):
+    files = {"docs/a.md": "One.\nTwo.\n"}
+    cite = {"path": "docs/a.md", "quote": "Two.", "verified": True, "start": 2, "end": 2}
+    answers = {"a": {"answer": "Two.", "answered": True, "citations": [cite]}}
+
+    def claude(args, cwd, prompt):
+        raise bench.ClaudeError("claude exited with 1: boom")
+
+    q = {"id": "q", "type": "direct", "question": "?", "expected": [{"path": "docs/a.md", "anchor": "One."}]}
+    (row,) = bench.run_questions(StubSystems(files, answers, tmp_path), ["a"], [q], tmp_path, claude)
+    assert row["judge"] == {"error": "claude exited with 1: boom"}
+    assert row["adjudicated"] == row["original"] and not (tmp_path / "adjudication.jsonl").read_text()
+
+
+def test_failed_rows_do_not_look_fast_or_cheap():
+    ok = {"system": "s", "original": {"file_hit": True, "line_overlap": True}, "seconds": 9.0, "cost_usd": 0.5}
+    ok |= {"adjudicated": ok["original"], "tokens": {"uncached": 10}}
+    failed = {"system": "s", "error": "boom", "original": {"file_hit": False, "line_overlap": False}}
+    failed |= {"adjudicated": failed["original"], "seconds": 0.0, "cost_usd": 0.0}
+    (t,) = bench.summary([ok, failed, failed], ["s"])
+    assert t["errors"] == 2 and t["original_line_overlap"] == "33%"
+    assert t["median_seconds"] == 9.0 and t["cost_usd"] == 0.5 and t["tokens"]["uncached"] == 10
+    (t,) = bench.summary([failed], ["s"])
+    assert t["median_seconds"] is None and t["cost_usd"] is None
+
+
+def test_chart_png_in_the_chart_enabled_run(tmp_path: Path):
+    pytest.importorskip("matplotlib", reason="run with `uv run --group charts pytest` to check the chart")
+    table = bench.summary([], ["cag:gpt-6-luna"])
+    assert bench.chart(table, tmp_path / "accuracy.png") == "![accuracy by system](accuracy.png)"
+    assert (tmp_path / "accuracy.png").read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
 
 
 def test_question_file_is_validated(tmp_path: Path):

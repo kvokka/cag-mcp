@@ -10,12 +10,16 @@ Edits file for the overlay degradation run (--edits), one JSON object per line:
     {"id": "e1", "path": "docs/a.md", "old": "text in the file", "new": "replacement",
      "question": "a question about the changed fact", "anchor": "verbatim text of the new fact"}
 
-The corpus is never modified in place: every system works on a temporary copy.
+The corpus is never modified in place: every system works on a temporary copy that holds only the selected regular
+files. The Claude systems (grep agent, judge) run `claude -p` read-only in that copy: built-in tools limited to
+Read, Grep and Glob, no MCP servers, `dontAsk` permission mode (anything that would prompt, such as a read outside
+the copy, is denied), and JSON output validated against a schema.
 """
 
 from __future__ import annotations
 
 import argparse
+import difflib
 import hashlib
 import json
 import math
@@ -49,13 +53,25 @@ SYSTEMS = (
 LABELS = {"naive-vector:gpt-6-luna": "naive vector baseline (gpt-6-luna)"}
 OVERLAY_LEVELS = (0, 5, 10, 25, 50)
 QUESTION_TYPES = ("direct", "paraphrased", "multi", "unanswered")
+# USD per 1M tokens, from the text-embedding-3-small model page (checked 2026-11-28).
+EMBEDDING_PRICE = 0.02
 CITE_PROMPT = (
-    "Answer the question from the documentation in the current directory, briefly. Reply with only a JSON object: "
-    '{"answer": str, "answered": bool, "citations": [{"path": str, "quote": str}]} where path is relative to the '
-    "current directory and quote is a short verbatim excerpt of that file. Set answered to false when the "
-    "documentation does not answer the question.\n\nQuestion: "
+    "Answer the question from the documentation in the current directory, briefly. Each citation's path is "
+    "relative to the current directory and its quote is a short verbatim excerpt of that file. Set answered to "
+    "false when the documentation does not answer the question.\n\nQuestion: "
 )
-ClaudeRunner = Callable[[list[str], Path], dict[str, Any]]
+JUDGE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["correct", "reasoning"],
+    "properties": {"correct": {"type": "boolean"}, "reasoning": {"type": "string"}},
+}
+# (argv, working directory, prompt sent on stdin) -> the parsed `--output-format json` envelope
+ClaudeRunner = Callable[[list[str], Path, str], dict[str, Any]]
+
+
+class ClaudeError(Exception):
+    """`claude -p` failed, or its reply holds no valid structured output."""
 
 
 # --- inputs ------------------------------------------------------------------------------------------------------
@@ -74,9 +90,12 @@ def validate_questions(questions: list[dict[str, Any]]) -> None:
             raise SystemExit(f"question {q['id']}: type must be one of {QUESTION_TYPES}")
 
 
-def copy_corpus(corpus: Path, into: Path) -> Path:
+def copy_corpus(corpus: Path, into: Path, include: list[str]) -> Path:
+    """A temporary copy of the selected regular files only: no symlinks, no `.claude/` settings or hooks."""
     target = into / "corpus"
-    shutil.copytree(corpus, target, ignore=shutil.ignore_patterns(".git"), symlinks=True)
+    for rel, text in select(corpus, tuple(include), (), respect_gitignore=False).files.items():
+        (target / rel).parent.mkdir(parents=True, exist_ok=True)
+        (target / rel).write_bytes(text.encode())
     return target
 
 
@@ -92,8 +111,10 @@ def expected_ranges(q: dict[str, Any], files: dict[str, str]) -> list[tuple[str,
 
 
 def score(q: dict[str, Any], result: dict[str, Any], expected: list[tuple[str, int | None, int | None]]) -> dict:
+    if "error" in result:  # a failed call is never right
+        return {"file_hit": False, "line_overlap": False, "verified_ratio": None}
     cited = [c for c in result.get("citations", []) if c.get("verified")]
-    if q["type"] == "unanswered" or not expected:
+    if q["type"] == "unanswered":
         correct = not result.get("answered", True)
         return {"file_hit": correct, "line_overlap": correct, "verified_ratio": _ratio(result)}
     file_hit = any(c["path"] == p for c in cited for p, _, _ in expected)
@@ -136,7 +157,10 @@ def _usage_dict(u: provider.Usage) -> dict[str, int]:
 
 
 class Systems:
-    def __init__(self, workdir: Path, corpus: Path, include: list[str], client: Any, claude: ClaudeRunner, key: str):
+    def __init__(
+        self, workdir: Path, corpus: Path, include: list[str], client: Any, claude: ClaudeRunner | None, key: str
+    ):
+        """`corpus` is the temporary copy made by copy_corpus."""
         self.workdir, self.corpus, self.include = workdir, corpus, include
         self.client, self.claude, self.key = client, claude, key
         self.files = select(corpus, tuple(include), (), respect_gitignore=False).files
@@ -190,9 +214,9 @@ class Systems:
         return {
             "answer": answer["answer"],
             "answered": answer["answered"],
-            "citations": citations.resolve(answer["citations"], self.files),
+            "citations": citations.resolve(answer["citations"], self.files.get),
             "tokens": _usage_dict(usage) | (extra or {}),
-            "cost_usd": provider.cost_usd(usage, provider.prices_for(model), "30m"),
+            "cost_usd": provider.cost_usd(usage, provider.prices_for(model), "30m"),  # priced per request
         }
 
     def _full_nocache(self, model: str, question: str) -> dict[str, Any]:
@@ -221,32 +245,28 @@ class Systems:
             f'<file path="{c["path"]}">\n{c["text"]}\n</file>\n' for c in top
         )
         result = self._answer_with(model, prefix, question, {"embedding": embed_tokens})
-        return result | {"cost_note": "embedding tokens not priced"}
+        embed_cost = embed_tokens * EMBEDDING_PRICE / 1_000_000
+        cost = None if result["cost_usd"] is None else result["cost_usd"] + embed_cost
+        return result | {"cost_usd": cost, "embedding_cost_usd": embed_cost}
 
     def _grep(self, which: str, question: str) -> dict[str, Any]:
-        args = [
-            "claude",
-            "-p",
-            "--model",
-            CLAUDE_MODELS[which],
-            "--allowedTools",
-            "Read,Grep,Glob",
-            "--output-format",
-            "json",
-            CITE_PROMPT + question,
-        ]
-        out = self.claude(args, self.corpus)
-        answer = _json_in(out.get("result", ""))
-        usage = out.get("usage", {})
+        out = self.claude(
+            claude_args(CLAUDE_MODELS[which], provider.ANSWER_SCHEMA), self.corpus, CITE_PROMPT + question
+        )
+        answer = structured(out)
+        if not isinstance(answer.get("answer"), str) or not isinstance(answer.get("citations"), list):
+            raise ClaudeError("the grep agent's structured output does not match the answer schema")
+        usage = out.get("usage") or {}
         return {
-            "answer": answer.get("answer", ""),
+            "answer": answer["answer"],
             "answered": bool(answer.get("answered", True)),
             "citations": citations.resolve(
                 [
                     {"path": str(c.get("path", "")), "quote": str(c.get("quote", ""))}
-                    for c in answer.get("citations", [])
+                    for c in answer["citations"]
+                    if isinstance(c, dict)
                 ],
-                self.files,
+                self.files.get,
             ),
             "tokens": {
                 "uncached": usage.get("input_tokens", 0),
@@ -263,28 +283,76 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return sum(x * y for x, y in zip(a, b, strict=True)) / (na * nb) if na and nb else 0.0
 
 
-def _json_in(text: str) -> dict[str, Any]:
-    match = re.search(r"\{.*\}", text, re.S)
+def claude_args(model: str, schema: dict[str, Any]) -> list[str]:
+    """`claude -p` read-only in the working directory; the prompt goes on stdin."""
+    return [
+        "claude",
+        "-p",
+        "--model",
+        model,
+        "--output-format",
+        "json",
+        "--json-schema",
+        json.dumps(schema),
+        "--tools",  # the only built-in tools available: no Bash, Edit, Write or web tools
+        "Read,Grep,Glob",
+        "--permission-mode",  # every call that would prompt is denied, e.g. a read outside the working directory
+        "dontAsk",
+        "--strict-mcp-config",  # no MCP servers from any configuration
+        "--disallowedTools",
+        "mcp__*",
+        "--no-session-persistence",
+    ]
+
+
+def structured(envelope: dict[str, Any]) -> dict[str, Any]:
+    """The schema-validated reply of a `--output-format json --json-schema` run."""
+    if envelope.get("is_error") or envelope.get("subtype", "success") != "success":
+        raise ClaudeError(f"claude reported an error: {str(envelope.get('result', envelope.get('subtype')))[:500]}")
+    data = envelope.get("structured_output")
+    if not isinstance(data, dict):
+        raise ClaudeError("claude returned no structured output")
+    return data
+
+
+def real_claude(args: list[str], cwd: Path, prompt: str) -> dict[str, Any]:
     try:
-        data = json.loads(match.group(0)) if match else {}
-    except ValueError:
-        data = {}
-    return data if isinstance(data, dict) else {}
-
-
-def real_claude(args: list[str], cwd: Path) -> dict[str, Any]:
-    out = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=900, check=False)
+        out = subprocess.run(args, cwd=cwd, input=prompt, capture_output=True, text=True, timeout=900, check=False)
+    except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+        raise ClaudeError(f"claude did not run: {e}") from None
     if out.returncode != 0:
-        return {"result": "", "error": out.stderr[-500:]}
-    return _json_in(out.stdout)
+        raise ClaudeError(f"claude exited with {out.returncode}: {(out.stderr or out.stdout)[-500:]}")
+    try:
+        envelope = json.loads(out.stdout)
+    except ValueError:
+        raise ClaudeError(f"claude printed no JSON: {out.stdout[-500:]}") from None
+    if not isinstance(envelope, dict):
+        raise ClaudeError("claude printed JSON that is not an object")
+    return envelope
 
 
-def fake_claude(args: list[str], cwd: Path) -> dict[str, Any]:
+def _envelope(body: dict[str, Any]) -> dict[str, Any]:
+    """The shape of a successful `claude -p --output-format json --json-schema` reply."""
+    return {
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "num_turns": 2,
+        "result": json.dumps(body),
+        "structured_output": body,
+        "session_id": "fake",
+        "total_cost_usd": None,  # the fake has no prices; the real CLI reports a number
+        "usage": {"input_tokens": 100, "cache_read_input_tokens": 0, "output_tokens": 20},
+    }
+
+
+def fake_claude(args: list[str], cwd: Path, prompt: str) -> dict[str, Any]:
     """A stand-in for `claude -p`: a grep agent picks the line sharing most words; the judge accepts verified quotes."""
-    prompt = args[-1]
-    if prompt.startswith("JUDGE"):
-        verdict = '"verified": true' in prompt
-        return {"result": json.dumps({"correct": verdict, "reasoning": "fake judge: trusts verified citations"})}
+    if '"correct"' in args[args.index("--json-schema") + 1]:
+        verdict = '"verified": true' in prompt and '"type": "unanswered"' not in prompt
+        return _envelope(
+            {"correct": verdict, "reasoning": "fake judge: trusts verified citations of answerable questions"}
+        )
     question = prompt.rsplit("Question: ", 1)[-1]
     words = {w.lower() for w in re.findall(r"[A-Za-z0-9_]{4,}", question)}
     best, best_score = None, 0
@@ -298,139 +366,183 @@ def fake_claude(args: list[str], cwd: Path) -> dict[str, Any]:
         if best
         else {"answer": "Not in the docs.", "answered": False, "citations": []}
     )
-    return {"result": json.dumps(body), "usage": {"input_tokens": 100, "output_tokens": 20}, "total_cost_usd": None}
+    return _envelope(body)
 
 
 # --- adjudication ------------------------------------------------------------------------------------------------
 
 
 def judge(claude: ClaudeRunner, corpus: Path, files: dict[str, str], q: dict[str, Any], result: dict) -> dict:
-    """A judge reads the cited lines and decides whether the answer is right despite the golden set."""
+    """A judge reads the cited lines and decides whether the answer is right despite the golden set.
+
+    Raises ClaudeError when the judge cannot give a verdict; that is never read as a verdict.
+    """
     cited = []
     for c in result.get("citations", []):
         lines = files.get(c["path"], "").splitlines()
         text = "\n".join(lines[c["start"] - 1 : c["end"]]) if c.get("verified") else "(quote not found)"
         cited.append({"path": c["path"], "verified": bool(c.get("verified")), "lines": text})
     prompt = (
-        "JUDGE. A benchmark question, the expected sources, a system's answer and the lines it cited follow. "
-        "Read the cited lines (and the files in the current directory if needed) and decide whether the answer is "
-        'right. Reply with only JSON: {"correct": bool, "reasoning": str}.\n\n'
+        "You judge a benchmark answer. A question, the expected sources, a system's answer and the lines it cited "
+        "follow. Read the cited lines (and the files in the current directory if needed) and decide whether the "
+        "answer is right.\n\n"
         + json.dumps(
             {"question": q, "answer": result.get("answer"), "answered": result.get("answered"), "cited": cited}
         )
     )
-    out = claude(["claude", "-p", "--model", JUDGE_MODEL, "--allowedTools", "Read,Grep,Glob", prompt], corpus)
-    verdict = _json_in(out.get("result", ""))
-    return {"correct": bool(verdict.get("correct")), "reasoning": str(verdict.get("reasoning", ""))}
+    verdict = structured(claude(claude_args(JUDGE_MODEL, JUDGE_SCHEMA), corpus, prompt))
+    if not isinstance(verdict.get("correct"), bool):
+        raise ClaudeError("the judge's structured output has no boolean `correct`")
+    return {"correct": verdict["correct"], "reasoning": str(verdict.get("reasoning", ""))}
+
+
+def adjudicate(gold: dict[str, Any], result: dict[str, Any]) -> dict[str, Any] | None:
+    """Update one question of the shared golden set from an answer the judge accepted; the change, if any."""
+    added = [{"path": c["path"], "anchor": c["quote"]} for c in result["citations"] if c.get("verified")]
+    added = [e for e in added if e not in gold["expected"]]
+    change: dict[str, Any] = {}
+    if gold["type"] == "unanswered" and result.get("answered"):
+        gold["type"] = "answered-by-adjudication"
+        change["note"] = "the golden set said unanswered; the judge accepted the answer"
+    if added and gold["type"] != "unanswered":
+        gold["expected"] += added
+        change["added"] = added
+    return change or None
 
 
 # --- the runs ----------------------------------------------------------------------------------------------------
 
 
 def run_questions(sys_: Systems, systems: list[str], questions: list[dict], out: Path, claude: ClaudeRunner) -> list:
+    """Ask every question of every system, judge the mismatches, then score every row against both golden sets."""
     rows = []
-    adjudicated = {q["id"]: list(q["expected"]) for q in questions}
+    gold = {q["id"]: {"type": q["type"], "expected": list(q["expected"])} for q in questions}
     with (out / "results.jsonl").open("w") as rf, (out / "adjudication.jsonl").open("w") as af:
         for system in systems:
             for q in questions:
                 try:
                     result = sys_.ask(system, q["question"])
                 except Exception as e:  # one failing system or question must not end the run
-                    result = {"error": provider.redact(str(e), sys_.key), "citations": [], "answered": True}
+                    result = {"error": provider.redact(str(e), sys_.key), "citations": []}
                 exp = expected_ranges(q, sys_.files)
                 row = {"system": system, "label": LABELS.get(system, system), "question": q["id"], "type": q["type"]}
                 row |= result | {"original": score(q, result, exp)}
                 if not row["original"]["line_overlap"] and "error" not in result:
-                    verdict = judge(claude, sys_.corpus, sys_.files, q, result)
-                    row["judge"] = verdict
-                    added = [
-                        {"path": c["path"], "anchor": c["quote"]}
-                        for c in result["citations"]
-                        if verdict["correct"] and c.get("verified")
-                    ]
-                    added = [e for e in added if e not in adjudicated[q["id"]]]
-                    if added or (verdict["correct"] and q["type"] == "unanswered"):
-                        if q["type"] != "unanswered":
-                            adjudicated[q["id"]] += added
-                        correction = {"question": q["id"], "system": system, "added": added}
-                        if q["type"] == "unanswered":
-                            correction["note"] = "the golden set says unanswered; the judge accepted the answer"
-                        af.write(json.dumps(correction | {"reasoning": verdict["reasoning"]}) + "\n")
+                    try:
+                        row["judge"] = judge(claude, sys_.corpus, sys_.files, q, result)
+                    except ClaudeError as e:
+                        row["judge"] = {"error": str(e)}
+                    if row["judge"].get("correct") and (change := adjudicate(gold[q["id"]], result)):
+                        record = {"question": q["id"], "system": system, "added": [], **change}
+                        af.write(json.dumps(record | {"reasoning": row["judge"]["reasoning"]}) + "\n")
                 rows.append(row)
                 rf.write(json.dumps(row) + "\n")
-    for row in rows:  # second scoring, against the adjudicated golden set
-        q = next(q for q in questions if q["id"] == row["question"])
-        adj = q | {"expected": adjudicated[q["id"]]}
-        if row["type"] == "unanswered" and row.get("judge", {}).get("correct"):
-            row["adjudicated"] = {
-                "file_hit": True,
-                "line_overlap": True,
-                "verified_ratio": row["original"]["verified_ratio"],
-            }
-        else:
-            row["adjudicated"] = score(adj, row, expected_ranges(adj, sys_.files))
+    for row in rows:  # second scoring of every row, against the adjudicated golden set
+        q = next(q for q in questions if q["id"] == row["question"]) | gold[row["question"]]
+        row["adjudicated"] = score(q, row, expected_ranges(q, sys_.files))
     return rows
 
 
-def apply_edits(root: Path, edits: list[dict], level: int, total_bytes: int) -> int:
-    """Apply the fact edits, then pad with line rewrites until about `level`% of the corpus volume changed."""
-    changed = 0
+def _selected_path(root: Path, files: dict[str, str], rel: str, what: str) -> Path:
+    """`rel` as a selected regular file inside the copy; anything else is refused before it is written."""
+    path = root / rel
+    if (
+        rel not in files
+        or Path(rel).is_absolute()
+        or ".." in Path(rel).parts
+        or path.is_symlink()
+        or not path.is_file()
+        or path.resolve() != root.resolve() / rel
+    ):
+        raise SystemExit(f"{what}: `{rel}` is not a selected regular file of the corpus copy")
+    return path
+
+
+def changed_bytes(old: dict[str, str], new: dict[str, str]) -> int:
+    """Bytes of the lines that differ between two versions of the selected files (new lines, and removed ones)."""
+    total = 0
+    for path in old.keys() | new.keys():
+        a = old.get(path, "").splitlines(keepends=True)
+        b = new.get(path, "").splitlines(keepends=True)
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+            if tag != "equal":
+                total += sum(len(x.encode()) for x in b[j1:j2]) or sum(len(x.encode()) for x in a[i1:i2])
+    return total
+
+
+def apply_edits(root: Path, files: dict[str, str], edits: list[dict], level: int) -> dict[str, str]:
+    """Apply the fact edits, then rewrite whole lines until about `level`% of the selected bytes changed.
+
+    `files` are the selected files of the copy at `root`; only those are written. Returns the new contents.
+    """
+    new = dict(files)
     if level == 0:
-        return 0
+        return new
     for e in edits:
-        path = root / e["path"]
-        text = path.read_text()
-        if e["old"] not in text:
+        _selected_path(root, files, e["path"], f"edit {e['id']}")
+        if e["old"] not in new[e["path"]]:
             raise SystemExit(f"edit {e['id']}: `old` text not found in {e['path']}")
-        path.write_text(text.replace(e["old"], e["new"], 1))
-        changed += len(e["new"].encode())
-    edited = {e["path"] for e in edits}
-    for path in sorted(p for p in root.rglob("*.md") if p.relative_to(root).as_posix() not in edited):
-        if changed >= total_bytes * level / 100:
-            break
-        lines = path.read_text().splitlines(keepends=True)
+        new[e["path"]] = new[e["path"]].replace(e["old"], e["new"], 1)
+    target = sum(len(t.encode()) for t in files.values()) * level / 100
+    changed = changed_bytes(files, new)
+    facts = [e["new"] for e in edits]
+    for rel in sorted(new):
+        lines = new[rel].splitlines(keepends=True)
         for i, line in enumerate(lines):
-            if changed >= total_bytes * level / 100:
+            if changed >= target:
                 break
-            if line.strip():
-                lines[i] = line.rstrip("\n") + " (revised)\n"
+            if line.strip() and not any(f in line for f in facts):  # the edited facts stay as they are
+                lines[i] = line[:-1] + " (revised)\n" if line.endswith("\n") else line + " (revised)"
                 changed += len(lines[i].encode())
-        path.write_text("".join(lines))
-    return changed
+        new[rel] = "".join(lines)
+    for rel, text in new.items():
+        if text != files[rel]:
+            _selected_path(root, files, rel, "padding").write_bytes(text.encode())
+    return new
 
 
 def run_overlay(
-    corpus: Path, include: list[str], edits: list[dict], out: Path, client: Any, claude: ClaudeRunner, key: str
+    work: Path, corpus: Path, include: list[str], edits: list[dict], out: Path, client: Any, key: str
 ) -> list[dict]:
+    """cag-mcp on gpt-6-luna at every edit level, over one snapshot.
+
+    `work` is the directory of the question run: the copy is recreated at the same path with the same state
+    directory, so the snapshot and cache that the measured questions wrote (or else level 0's own questions on the
+    unchanged copy) are the base, and the ledger knows them. Every later level answers from that snapshot with the
+    edits in the overlay. There is no warm-up call.
+    """
     rows = []
-    with tempfile.TemporaryDirectory() as tmp:
-        # One state dir and one corpus path for every level, so the ledger knows the cache the first level wrote.
-        work = Path(tmp)
-        for level in OVERLAY_LEVELS:
-            shutil.rmtree(work / "corpus", ignore_errors=True)
-            root = copy_corpus(corpus, work)
-            sys_ = Systems(work, root, include, client, claude, key)
-            eng = sys_.engine(ANSWER_MODELS[0], extra_toml="[overlay]\nmax_percent = 0\nmax_tokens = 0\n")
-            eng.rebuild()
-            eng.answer("Warm-up question that writes the cache of the snapshot.")
-            total = sum(len(t.encode()) for t in sys_.files.values())
-            changed = apply_edits(root, edits, level, total)
-            files = select(root, tuple(include), (), False).files
-            for e in edits:
+    for level in OVERLAY_LEVELS:
+        if (work / "corpus").exists():
+            shutil.rmtree(work / "corpus")
+        root = copy_corpus(corpus, work, include)
+        sys_ = Systems(work, root, include, client, None, key)
+        eng = sys_.engine(ANSWER_MODELS[0], extra_toml="[overlay]\nmax_percent = 0\nmax_tokens = 0\n")
+        files = apply_edits(root, sys_.files, edits, level)
+        changed = changed_bytes(sys_.files, files)
+        total = sum(len(t.encode()) for t in sys_.files.values())
+        for e in edits:
+            base = {"level": level, "changed_percent": round(100 * changed / total, 2), "edit": e["id"]}
+            q = {"type": "direct", "expected": [{"path": e["path"], "anchor": e["anchor"] if level else e["old"]}]}
+            started = time.monotonic()
+            try:
                 r = eng.answer(e["question"])
-                q = {"type": "direct", "expected": [{"path": e["path"], "anchor": e["anchor"] if level else e["old"]}]}
-                s = score(q, r, expected_ranges(q, files))
-                rows.append(
-                    {
-                        "level": level,
-                        "changed_percent": round(100 * changed / total, 2),
-                        "edit": e["id"],
-                        "overlay_bytes": r["overlay_bytes"],
-                        "answer": r["answer"],
-                        "citations": r["citations"],
-                    }
-                    | s
-                )
+            except Exception as ex:  # recorded, never counted as fast, cheap or right
+                rows.append(base | {"error": provider.redact(str(ex), key)} | score(q, {"error": 1}, []))
+                continue
+            rows.append(
+                base
+                | {
+                    "seconds": round(time.monotonic() - started, 3),
+                    "snapshot": r["snapshot"],
+                    "overlay_bytes": r["overlay_bytes"],
+                    "tokens": _usage_dict(r["usage"]),
+                    "cost_usd": r["cost_usd"],
+                    "answer": r["answer"],
+                    "citations": r["citations"],
+                }
+                | score(q, r, expected_ranges(q, files))
+            )
     with (out / "overlay.jsonl").open("w") as f:
         f.writelines(json.dumps(r) + "\n" for r in rows)
     return rows
@@ -443,27 +555,29 @@ def _pct(xs: list[bool]) -> str:
     return f"{100 * sum(xs) / len(xs):.0f}%" if xs else "n/a"
 
 
+TOKEN_COLUMNS = ("uncached", "cached", "written", "output", "embedding")
+
+
 def summary(rows: list[dict], systems: list[str]) -> list[dict]:
+    """Accuracy over every row (a failed row is wrong); time, tokens and cost over the rows that succeeded."""
     out = []
     for system in systems:
         rs = [r for r in rows if r["system"] == system]
-        costs = [r.get("cost_usd") for r in rs]
+        ok = sorted((r for r in rs if "error" not in r), key=lambda r: r.get("seconds", 0))
+        costs = [r.get("cost_usd") for r in ok]
         out.append(
             {
                 "system": LABELS.get(system, system),
                 "questions": len(rs),
-                "errors": sum(1 for r in rs if "error" in r),
+                "errors": len(rs) - len(ok),
                 **{
                     f"{g}_{m}": _pct([r[g][m] for r in rs])
                     for g in ("original", "adjudicated")
                     for m in ("file_hit", "line_overlap")
                 },
-                "median_seconds": sorted(r.get("seconds", 0) for r in rs)[len(rs) // 2] if rs else 0,
-                "tokens": {
-                    k: sum(r.get("tokens", {}).get(k, 0) for r in rs)
-                    for k in ("uncached", "cached", "written", "output")
-                },
-                "cost_usd": None if None in costs else round(sum(costs), 6),
+                "median_seconds": ok[len(ok) // 2]["seconds"] if ok else None,
+                "tokens": {k: sum(r.get("tokens", {}).get(k, 0) for r in ok) for k in TOKEN_COLUMNS},
+                "cost_usd": None if not ok or None in costs else round(sum(costs), 6),
             }
         )
     return out
@@ -510,17 +624,24 @@ def write_report(out: Path, corpus: Path, rows: list, overlay: list, systems: li
             "Embedding model": EMBEDDING_MODEL,
         },
     )
-    text += "## Accuracy and cost\n\nEvery metric twice: against the original golden set and the adjudicated one.\n\n"
+    text += (
+        "## Accuracy and cost\n\nEvery metric twice: against the original golden set and the adjudicated one. "
+        "A failed row counts as wrong; time, tokens and cost cover only the rows that succeeded. The naive "
+        "baseline's cost includes its embeddings (the index is embedded once, within its first question).\n\n"
+    )
     text += "| system | questions | errors | file hit (orig / adj) | lines overlap (orig / adj) | median s | "
-    text += "uncached | cached | written | output | cost $ |\n|---|---|---|---|---|---|---|---|---|---|---|\n"
+    text += "uncached | cached | written | output | embedding | cost $ |\n"
+    text += "|---|---|---|---|---|---|---|---|---|---|---|---|\n"
     for t in table:
         tok = t["tokens"]
         cost = "tokens only" if t["cost_usd"] is None else f"{t['cost_usd']:.4f}"
+        median = "n/a" if t["median_seconds"] is None else t["median_seconds"]
         text += (
             f"| {t['system']} | {t['questions']} | {t['errors']} "
             f"| {t['original_file_hit']} / {t['adjudicated_file_hit']} "
-            f"| {t['original_line_overlap']} / {t['adjudicated_line_overlap']} | {t['median_seconds']} | "
-            f"{tok['uncached']:,} | {tok['cached']:,} | {tok['written']:,} | {tok['output']:,} | {cost} |\n"
+            f"| {t['original_line_overlap']} / {t['adjudicated_line_overlap']} | {median} | "
+            + " | ".join(f"{tok[k]:,}" for k in TOKEN_COLUMNS)
+            + f" | {cost} |\n"
         )
     text += "\n" + chart(table, out / "accuracy.png") + "\n\n"
     corrections = load_jsonl(out / "adjudication.jsonl") if (out / "adjudication.jsonl").is_file() else []
@@ -529,17 +650,19 @@ def write_report(out: Path, corpus: Path, rows: list, overlay: list, systems: li
     )
     if overlay:
         text += (
-            "## Overlay degradation (cag-mcp on gpt-6-luna)\n\n| level % | changed % | questions | file hit | lines "
+            "## Overlay degradation (cag-mcp on gpt-6-luna)\n\nChanged % is measured on the selected files of the "
+            "copy. Level 0 builds the snapshot; every later level answers from it with an overlay.\n\n"
+            "| level % | changed % | questions | errors | file hit | lines overlap | verified citations |\n"
+            "|---|---|---|---|---|---|---|\n"
         )
-        text += "overlap | verified citations |\n|---|---|---|---|---|---|\n"
         for level in OVERLAY_LEVELS:
             rs = [r for r in overlay if r["level"] == level]
             ratios = [r["verified_ratio"] for r in rs if r["verified_ratio"] is not None]
             verified = f"{100 * sum(ratios) / len(ratios):.0f}%" if ratios else "n/a"
             changed = rs[0]["changed_percent"] if rs else "n/a"
             text += (
-                f"| {level} | {changed} | {len(rs)} | {_pct([r['file_hit'] for r in rs])} "
-                f"| {_pct([r['line_overlap'] for r in rs])} | {verified} |\n"
+                f"| {level} | {changed} | {len(rs)} | {sum(1 for r in rs if 'error' in r)} "
+                f"| {_pct([r['file_hit'] for r in rs])} | {_pct([r['line_overlap'] for r in rs])} | {verified} |\n"
             )
     report = out / "REPORT.md"
     report.write_text(text)
@@ -574,11 +697,12 @@ def main(argv: list[str] | None = None) -> int:
 
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        sys_ = Systems(work, copy_corpus(args.corpus, work), include, client, claude, key)
+        sys_ = Systems(work, copy_corpus(args.corpus, work, include), include, client, claude, key)
         rows = run_questions(sys_, systems, questions, out, claude)
-    with (out / "results.jsonl").open("w") as f:  # rewritten with the adjudicated scores
-        f.writelines(json.dumps(r, default=str) + "\n" for r in rows)
-    overlay = run_overlay(args.corpus, include, load_jsonl(args.edits), out, client, claude, key) if args.edits else []
+        with (out / "results.jsonl").open("w") as f:  # rewritten with the adjudicated scores
+            f.writelines(json.dumps(r, default=str) + "\n" for r in rows)
+        edits = load_jsonl(args.edits) if args.edits else []
+        overlay = run_overlay(work, args.corpus, include, edits, out, client, key) if edits else []
     report = write_report(out, args.corpus, rows, overlay, systems, args.dry_run)
     print(f"report: {report}")
     return 0

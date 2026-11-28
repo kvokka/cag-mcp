@@ -631,10 +631,12 @@ two more columns score the fact the question asks about, `old_fact` at level 0 a
 and a final period, equals the fact or one of the edit's accepted short answers, normalized the same way; a
 sentence that mentions the fact,
 rejects it or gives a longer value such as `3.130` does not count), and `quotes_fact`, a verified citation of the
-edited file whose quote, where it stands in that file, spans an occurrence of the fact that is a whole value in the
+edited file whose quote, at the place in that file where the citation verifier resolved it (its first
+whitespace-normalized match, case kept), spans an occurrence of the fact that is a whole value in the
 file text and lies within the expected anchor (`old` at level 0). The boundaries are checked in the file, not in the
 quote: `Avoid Python 3.13` verifies against a line `Avoid Python 3.130.` but quotes part of a longer value, and a
-quote of the fact outside the anchor does not count. A correct citation counts in `quotes_fact` whatever the
+quote of the fact outside the anchor does not count, nor does `Python 3.13` when its first match in the file is
+that aside, even if a later match is the edited fact. A correct citation counts in `quotes_fact` whatever the
 answer says. The report says plainly when the run could not measure cached overlays, for example when level 0 failed or the corpus is below the
 provider's cache minimum.
 

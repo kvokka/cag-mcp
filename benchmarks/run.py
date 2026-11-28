@@ -134,15 +134,21 @@ def score(q: dict[str, Any], result: dict[str, Any], expected: list[tuple[str, i
     return {"file_hit": file_hit, "line_overlap": overlap, "verified_ratio": _ratio(result)}
 
 
+def _ws(text: str) -> str:
+    """Text with its whitespace collapsed, as `citations.locate` matches a quote (case kept)."""
+    return " ".join(text.split())
+
+
 def _norm(text: str) -> str:
-    """Text as facts are compared: whitespace collapsed, case folded."""
-    return " ".join(text.split()).casefold()
+    """Text as answers are compared: whitespace collapsed, case folded."""
+    return _ws(text).casefold()
 
 
 def _facts(text: str, fact: str) -> list[tuple[int, int]]:
-    """Where `fact` stands in `text` as a whole value, both normalized as `_norm` (spans in the normalized text): not
-    inside a longer word or number, so `3.13` is not in `3.130`, `13.13` or `3.13.1`."""
-    return [m.span() for m in re.finditer(rf"(?<![\w.]){re.escape(_norm(fact))}(?!\w|\.\w)", _norm(text))]
+    """Where `fact` stands in `text` as a whole value, whitespace collapsed in both and case ignored (spans in
+    `_ws(text)`): not inside a longer word or number, so `3.13` is not in `3.130`, `13.13` or `3.13.1`."""
+    pattern = rf"(?<![\w.]){re.escape(_ws(fact))}(?!\w|\.\w)"
+    return [m.span() for m in re.finditer(pattern, _ws(text), re.IGNORECASE)]
 
 
 def has_fact(text: str, fact: str) -> bool:
@@ -166,24 +172,24 @@ def states_fact(result: dict[str, Any], forms: list[str]) -> bool:
 
 
 def quotes_fact(result: dict[str, Any], text: str, path: str, anchor: str, fact: str) -> bool:
-    """Whether an answer cites the level's fact itself: a verified citation of `path` whose quote, where it stands in
-    the file's `text`, spans an occurrence of `fact` that is a whole value in that text (`_facts`) and lies within the
-    expected `anchor` (its first occurrence, as `expected_ranges` finds it). The boundaries are checked in the file, not
-    in the quote alone: `Avoid Python 3.13` verifies against `Avoid Python 3.130.` but quotes the start of a longer
-    value. A quote of other text on the expected lines (the start the two versions share, an aside added beside the
-    edit) or of the fact elsewhere verifies, and may overlap those lines, but does not show the fact."""
-    body, mark = _norm(text), _norm(anchor)
+    """Whether an answer cites the level's fact itself: a verified citation of `path` whose quote, at the place in the
+    file's `text` the citation verifier resolved it to (its first whitespace-collapsed match, as `citations.locate`
+    finds it), spans an occurrence of `fact` that is a whole value in that text (`_facts`) and lies within the expected
+    `anchor` (its first match, as `expected_ranges` finds it). The boundaries are checked in the file, not in the quote
+    alone: `Avoid Python 3.13` verifies against `Avoid Python 3.130.` but quotes the start of a longer value, and so
+    does `Python 3.13` when its first match is that aside, even if a later match is the edited fact. A quote of other
+    text on the expected lines (the start the two versions share, an aside added beside the edit) or of the fact
+    elsewhere verifies, and may overlap those lines, but does not show the fact."""
+    body, mark = _ws(text), _ws(anchor)
     at = body.find(mark)
     if not result.get("answered") or at < 0 or not mark:
         return False
     facts = [(s, e) for s, e in _facts(text, fact) if at <= s and e <= at + len(mark)]
     for c in result.get("citations", []):
-        quote = _norm(c["quote"]) if c.get("verified") and c["path"] == path else ""
+        quote = _ws(c["quote"]) if c.get("verified") and c["path"] == path else ""
         i = body.find(quote) if quote else -1
-        while i >= 0:
-            if any(i <= s and e <= i + len(quote) for s, e in facts):
-                return True
-            i = body.find(quote, i + 1)
+        if i >= 0 and any(i <= s and e <= i + len(quote) for s, e in facts):
+            return True
     return False
 
 

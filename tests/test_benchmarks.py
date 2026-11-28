@@ -1173,6 +1173,35 @@ def test_overlay_accuracy_scores_the_fact_the_question_asks_about(
     assert client.calls == []
 
 
+@pytest.mark.parametrize(
+    ("new", "quote", "overlap", "quotes"),
+    [
+        # `Python 3.13` first matches inside the aside's 3.130, a line before the edited fact: the verifier resolves it
+        # there, so it neither overlaps the expected line nor quotes the fact, though a later match is the fact
+        ("Avoid Python 3.130.\nWidget requires Python 3.13 or newer.", "Python 3.13", False, False),
+        ("Avoid Python 3.130. Widget requires Python 3.13 or newer.", "Python 3.13", True, False),  # one line
+        ("Avoid Python 3.130.\nWidget requires Python 3.13 or newer.", LINE, True, True),  # the controls: the whole
+        ("Avoid Python 3.130. Widget requires Python 3.13 or newer.", LINE, True, True),  # requirement quoted
+    ],
+    ids=["aside-line-before", "aside-same-line", "aside-line-before-whole-quote", "aside-same-line-whole-quote"],
+)
+def test_overlay_quotes_the_fact_only_where_the_verifier_resolved_the_quote(
+    tmp_path: Path, new: str, quote: str, overlap: bool, quotes: bool
+):
+    edits = [bench.load_jsonl(FIXTURE / "edits.jsonl")[0] | {"new": new}]
+    given = {"answer": "3.13", "answered": True, "citations": [{"path": "docs/install.md", "quote": quote}]}
+    rows = bench.run_overlay(
+        tmp_path / "w", FIXTURE / "corpus", ["**/*.md"], edits, tmp_path, bench.BenchClient(answer=lambda r: given), ""
+    )
+    later = [r for r in rows if r["level"]]
+    assert all(r["overlay_measured"] and r["verified_ratio"] == 1.0 and r["states_fact"] for r in later)
+    assert all(r["line_overlap"] is overlap and r["quotes_fact"] is quotes for r in later)
+    report = bench.write_report(tmp_path, FIXTURE / "corpus", [], rows, ["cag:gpt-6-luna"], True).read_text()
+    pct = {True: "100%", False: "0%"}
+    end = f"| 1/1 | 100% | {pct[overlap]} | 100% | 100% | {pct[quotes]} |"
+    assert all(line.endswith(end) for line in level_rows(report, 5, 10, 25, 50))
+
+
 def schema_client(short: int, counted: int = 120) -> bench.BenchClient:
     """The fixture's client with a 120-token answer schema rendered before the cache breakpoint, as the provider
     documents: the count of a request that carries `text` adds `counted` tokens for it, and every cache write and read

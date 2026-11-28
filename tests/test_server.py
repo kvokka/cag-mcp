@@ -146,12 +146,18 @@ def test_errors_are_readable_and_never_contain_the_key(project, env):
 
 
 @pytest.mark.skipif(shutil.which("uv") is None, reason="needs uv")
-def test_server_starts_under_uv_over_stdio(project, env):
+def test_server_starts_under_uv_over_stdio(project, env, tmp_path):
     """The plugin's way of starting the server, with the offline fake provider."""
     params = StdioServerParameters(
         command="uv",
         args=["run", "--frozen", "--quiet", "--project", str(ROOT), "cag-mcp"],
-        env=dict(os.environ) | env | {"CLAUDE_PROJECT_DIR": str(project), "CAG_MCP_PROVIDER": "fake"},
+        env={k: v for k, v in os.environ.items() if not k.startswith("CAG_MCP_")}
+        | {
+            "CLAUDE_PROJECT_DIR": str(project),
+            "CAG_MCP_PROVIDER": "fake",
+            "CAG_MCP_STATE_DIR": str(tmp_path / "state"),
+            "XDG_CONFIG_HOME": env["XDG_CONFIG_HOME"],
+        },
     )
 
     async def main():

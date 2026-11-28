@@ -44,7 +44,7 @@ def _mask_regex(mask: str) -> re.Pattern[str]:
         elif c == "?":
             out, i = out + "[^/]", i + 1
         elif c == "[" and (end := mask.find("]", i + 2)) != -1:
-            body = mask[i + 1 : end]
+            body = mask[i + 1 : end].replace("[", "\\[")  # `[[]` matches a literal `[`
             out += "[" + ("^" + body[1:] if body.startswith("!") else body) + "]"
             i = end + 1
         else:
@@ -103,7 +103,13 @@ def read_file(root: Path, rel: str) -> str:
 
 
 def attr(path: str) -> str:
+    """A path as written in the prompt's `path="..."` attributes; `unattr` reverses it."""
     return path.replace("&", "&amp;").replace('"', "&quot;")
+
+
+def unattr(path: str) -> str:
+    """The path of a file from its prompt form, so `R&amp;D.md` is `R&D.md` and `R&amp;amp;D.md` is `R&amp;D.md`."""
+    return re.sub(r"&(amp|quot);", lambda m: "&" if m[1] == "amp" else '"', path)
 
 
 def file_block(path: str, text: str) -> str:

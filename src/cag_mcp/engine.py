@@ -100,15 +100,15 @@ class Engine:
             self._clients[key] = self.client_factory(s)
         return self._clients[key]
 
-    def _select(self, s: Settings, require: bool = True) -> Selection:
-        """The corpus's files, never the server's own state (snapshots, ledgers) when state_dir is in the project."""
+    def _select(self, cfg: Config, s: Settings, require: bool = True) -> Selection:
+        """The corpus's files, never the server's own state (snapshots, ledgers) of any configured corpus whose
+        state_dir is inside the project."""
         exclude = s.exclude
-        try:
-            state = self._cdir(s).parent.resolve().relative_to(self.project_root.resolve())
-        except ValueError:
-            pass
-        else:  # glob characters of the directory name match only themselves
-            exclude += (re.sub(r"([*?\[])", r"[\1]", state.as_posix()) + "/**",)
+        root = self.project_root.resolve()
+        rid = store.repo_id(self.project_root)
+        for state in sorted({(c.state_dir / rid).resolve() for c in cfg.corpora.values()}):
+            if state.is_relative_to(root):  # glob characters of the directory name match only themselves
+                exclude += (re.sub(r"([*?\[])", r"[\1]", state.relative_to(root).as_posix()) + "/**",)
         sel = select(self.project_root, s.include, exclude, s.respect_gitignore)
         if require and not sel.files:
             raise CorpusError(f"corpus `{s.name}` selects no files; check include/exclude in {PROJECT_FILE}")
@@ -133,7 +133,8 @@ class Engine:
     def choose(
         self, s: Settings, sel: Selection, inventory: list[tuple[store.Snapshot, store.Ledger]] | None = None
     ) -> Choice:
-        """Among snapshots predicted alive, the smallest overlay within both limits; else a new snapshot."""
+        """Among snapshots predicted alive, the smallest overlay within both limits of its own snapshot; else a new
+        snapshot."""
         now = self.clock()
         live, same_files = [], None
         for snap, lg in self.inventory(s) if inventory is None else inventory:
@@ -150,14 +151,20 @@ class Engine:
             if same_files:  # the stored prefix is reused instead of rendering the same one again
                 return Choice(same_files, Overlay(), "no snapshot with a live cache; same files as a stored snapshot")
             return Choice(None, Overlay(), "no snapshot with a live cache")
-        ov, _, _, snap, lg = min(live, key=lambda t: (t[0].size, t[1], t[2]))
+
+        def problems(ov: Overlay, lg: store.Ledger) -> list[str]:
+            return _limit_problems(s, _tokens(ov.size, lg.ratio()), lg.prefix_tokens())
+
+        # each candidate is held to its own limits first: a larger snapshot may fit where a smaller one does not
+        eligible = [c for c in live if c[0].empty or (s.overlay_enabled and not problems(c[0], c[4]))]
+        if not eligible:
+            if not s.overlay_enabled:
+                return Choice(None, Overlay(), "files changed and the overlay is disabled")
+            ov, _, _, _, lg = min(live, key=lambda t: (t[0].size, t[1], t[2]))
+            return Choice(None, Overlay(), "smallest overlay is " + " and ".join(problems(ov, lg)))
+        ov, _, _, snap, _ = min(eligible, key=lambda t: (t[0].size, t[1], t[2]))
         if ov.empty:
             return Choice(snap, ov, "live cache, no changes")
-        if not s.overlay_enabled:
-            return Choice(None, Overlay(), "files changed and the overlay is disabled")
-        problems = _limit_problems(s, _tokens(ov.size, lg.ratio()), lg.prefix_tokens())
-        if problems:
-            return Choice(None, Overlay(), "smallest overlay is " + " and ".join(problems))
         return Choice(snap, ov, "live cache with an overlay within limits")
 
     def _build(self, s: Settings, sel: Selection) -> store.Snapshot:
@@ -208,7 +215,7 @@ class Engine:
         if not question.strip():
             raise CorpusError("the question is empty")
         s = self._settings(cfg, corpus)
-        sel = self._select(s)
+        sel = self._select(cfg, s)
         choice = self._cleanup_and_choose(s, sel)
         snap = choice.snapshot or self._build(s, sel)
         tail = ([choice.overlay.text] if not choice.overlay.empty else []) + [f"Question: {question.strip()}"]
@@ -249,7 +256,7 @@ class Engine:
         if cfg is None:
             return self.hint()
         s = self._settings(cfg, corpus)
-        sel = self._select(s)
+        sel = self._select(cfg, s)
         with store.corpus_lock(self._cdir(s)):
             store.cleanup(self._cdir(s), self.clock())
         snap = self._build(s, sel)
@@ -268,13 +275,13 @@ class Engine:
         if cfg is None:
             return self.hint()
         names = [corpus] if corpus else sorted(cfg.corpora)
-        return "\n\n".join(self._status_one(self._settings(cfg, n)) for n in names)
+        return "\n\n".join(self._status_one(cfg, self._settings(cfg, n)) for n in names)
 
-    def _status_one(self, s: Settings) -> str:
+    def _status_one(self, cfg: Config, s: Settings) -> str:
         now = self.clock()
         out = [f"## corpus `{s.name}`", f"model: {s.model}, cache_ttl: {s.cache_ttl}"]
         warnings: list[str] = []
-        sel = self._select(s, require=False)
+        sel = self._select(cfg, s, require=False)
         skipped = ["skipped (not UTF-8): " + ", ".join(sel.skipped)] if sel.skipped else []
         if not sel.files:
             return "\n".join(

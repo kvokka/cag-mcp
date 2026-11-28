@@ -5,7 +5,7 @@ import pytest
 from cag_mcp import store
 from cag_mcp.engine import Engine
 
-from .conftest import PROJECT_TOML, commit, git, write
+from .conftest import DOCS, PROJECT_TOML, commit, git, write
 
 H = 3600
 
@@ -16,8 +16,8 @@ def corpus_dir(engine: Engine) -> Path:
 
 
 def choose(engine: Engine):
-    s = engine._config().corpora["default"]
-    return engine.choose(s, engine._select(s))
+    cfg = engine._config()
+    return engine.choose(cfg.corpora["default"], engine._select(cfg, cfg.corpora["default"]))
 
 
 def test_unchanged_checkout_reuses_the_live_snapshot(engine, fake):
@@ -250,7 +250,8 @@ def test_an_in_project_state_dir_is_never_part_of_the_corpus(project, env, fake,
     replies = [eng.answer("How do I install?") for _ in range(3)]
     assert len({r["snapshot"] for r in replies}) == 1 and len(store.snapshots(corpus_dir(eng))) == 1
     assert all(r["usage"].cached > 0 for r in replies[1:]) and all(r["overlay_bytes"] == 0 for r in replies)
-    assert not any(p.startswith(".state/") for p in eng._select(eng._config().corpora["default"]).files)
+    cfg = eng._config()
+    assert not any(p.startswith(".state/") for p in eng._select(cfg, cfg.corpora["default"]).files)
     assert len({c["input"][0]["content"][0]["text"] for c in fake.calls}) == 1
 
 
@@ -259,3 +260,42 @@ def test_status_lists_skipped_files_when_nothing_else_is_selected(project, engin
     commit(project, "bad")
     text = engine.status()
     assert "selects no files" in text and "skipped (not UTF-8): bad.md" in text
+
+
+def test_state_of_every_corpus_stays_out_of_every_corpus(project, env, fake, clock):
+    write(
+        project,
+        {
+            ".cag-mcp.toml": "".join(
+                f'[corpus.{n}]\ninclude = ["**/*"]\nrespect_gitignore = false\nstate_dir = "{project / d}"\n'
+                for n, d in (("a", ".st-a"), ("b", "st b[1]"))
+            )
+        },
+    )
+    eng = Engine(project, env=env, client_factory=lambda s: fake, clock=clock)
+    replies = [eng.answer("How do I install?", corpus) for corpus in ("a", "b", "a", "b")]
+    assert replies[0]["snapshot"] == replies[2]["snapshot"] and replies[1]["snapshot"] == replies[3]["snapshot"]
+    assert all(r["usage"].cached > 0 for r in replies[2:])
+    prefixes = [c["input"][0]["content"][0]["text"] for c in fake.calls]
+    assert not any(".st-a/" in p or "st b[1]/" in p for p in prefixes)
+    status = eng.status()
+    assert "files: 5," in status and ".st-a" not in status and "st b" not in status
+
+
+def test_a_larger_snapshot_whose_overlay_fits_its_limits_beats_a_rebuild(project, engine, fake):
+    small = engine.answer("How do I install?")["snapshot"]
+    extra = "".join(f"Extra line {i} belongs only to the larger snapshot.\n" for i in range(160))
+    write(project, {"docs/extra.md": extra})
+    commit(project, "extra")
+    large = engine.answer("How do I install?")["snapshot"]
+    assert large != small
+    (project / "docs/extra.md").unlink()
+    edit = "".join(f"Install step {i}: run the installer again if step {i - 1} failed.\n" for i in range(14))
+    write(project, {"docs/install.md": DOCS["docs/install.md"] + edit})
+    commit(project, "edit")
+    choice = choose(engine)
+    assert choice.snapshot.id == large and not choice.overlay.empty
+    assert f"snapshot in use: {large}" in engine.status()
+    reply = engine.answer("How do I install?")
+    assert reply["snapshot"] == large and reply["overlay_bytes"] > 0 and reply["usage"].cached > 0
+    assert len(store.snapshots(corpus_dir(engine))) == 2

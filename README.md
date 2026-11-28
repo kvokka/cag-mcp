@@ -346,7 +346,8 @@ again, while a step with copies missing is sent again (its earlier records stay 
 the report uses the complete attempt). The spend is the cost of every record plus, for each copy whose record was
 lost, its share of the worst-case estimate. A run directory refuses to resume with another `--model` or with live
 and dry mode swapped. A dry run also keeps the fake client's simulated cache in `fake_cache.json` beside the
-journal, saved after every request, so a resumed process continues the virtual clock and reads the entries the
+journal, saved after every request of the schedule (a `--smoke --dry-run` in the same directory leaves it alone),
+so a resumed process continues the virtual clock and reads the entries the
 stopped one wrote, without sending or charging its requests again. Late steps run as soon as the process is back; every
 record carries the planned and the actual UTC time and the hours since the actual write of the cache entry it
 reads (a read that missed and wrote the entry again counts as a write). That age is unavailable (`n/a` in the
@@ -384,7 +385,9 @@ gives the same hits. S5 pairs each prewarm read with the S1 55k read of the same
 14 h) and shows both actual delays. A pair counts only when both reads succeeded, both original writes (the prewarm
 and the S1 write) were recorded as billed, and neither probe was sent again after an interrupted attempt. A hit and a
 miss count as a difference only when the entry that hit was at least as old as the one that missed; when the entry
-that hit was younger, one shared lifetime between the two ages explains both and the pair is inconclusive.
+that hit was younger, one shared lifetime between the two ages explains both and the pair is inconclusive. Two
+reads with the same outcome count as agreeing only when their actual ages are within 0.25 h of each other; further
+apart, the pair keeps its line and is not counted (an entry may have lived past the younger age and not the older).
 "Did not match" needs a counted difference, "matched" needs all four pairs counted and agreeing, and anything else
 is reported as inconclusive; S6 says when a tail request neither read nor wrote the cache; S7 reports how many copies
 succeeded and how many of those billed a write, including none, claims that the provider serialized the cold start

@@ -89,6 +89,7 @@ def test_max_usd_guard_stops_and_a_restart_resumes(tmp_path: Path):
     assert research.main(["--dry-run", "--run-dir", str(whole), "--scenarios", "S2"]) == 0
     assert research.main(["--dry-run", "--run-dir", str(part), "--scenarios", "S2", "--max-usd", "0.065"]) == 2
     assert {r["action"] for r in records(part)} == {"write"}  # stopped after the original writes
+    assert research.main(["--dry-run", "--smoke", "--run-dir", str(part)]) == 0  # its own entries, not the schedule's
     assert research.main(["--dry-run", "--run-dir", str(part), "--scenarios", "S2"]) == 0
     assert outcomes(part) == outcomes(whole)
     eleven = [v for k, v in outcomes(part).items() if "@11h:read" in k]
@@ -687,21 +688,48 @@ def test_a_late_prewarm_read_explained_by_one_shared_lifetime_is_inconclusive(tm
     assert "did not match" not in s5 and "3 of 4 planned delays agree" in s5
 
 
-def test_prewarmed_entries_that_die_sooner_than_normal_writes_do_not_match(tmp_path: Path, monkeypatch):
-    # A fake whose prewarmed entries live 12 h while ordinary writes live 13.1 h: at 12.5 h only S1 hits.
-    r = natural_lifetime_runner(tmp_path / "run", monkeypatch, 13.1, read_extends=False)
+def shift_prewarm(r, hours: float) -> None:
+    """Prewarmed entries of the runner's fake live `hours` longer (or shorter) than ordinary writes."""
     create = r.client._create
 
-    def short_prewarm(**request):
+    def shifted(**request):
         out = create(**request)
         if request["prompt_cache_options"].get("prewarm"):
             scope = (request["model"], request["prompt_cache_key"])
             for key, (exp, ttl) in r.client.cache.items():
                 if key[:2] == scope:
-                    r.client.cache[key] = (exp - 1.1 * research.H, ttl)
+                    r.client.cache[key] = (exp + hours * research.H, ttl)
         return out
 
-    r.client.responses.create = short_prewarm
+    r.client.responses.create = shifted
+
+
+def test_a_late_prewarm_read_that_missed_like_its_control_is_not_counted_as_agreement(tmp_path: Path, monkeypatch):
+    # Ordinary writes live 12 h, prewarmed entries 12.9 h; the prewarm read planned at 12.5 h goes out at 13.5 h, so
+    # both miss although the prewarmed entry was still alive at 12.5 h.
+    r = natural_lifetime_runner(tmp_path / "run", monkeypatch, 12, read_extends=False)
+    shift_prewarm(r, 0.9)
+    request = research.Runner.request
+
+    def late(self, run_id, step):
+        if step["probe"] == "S5-prewarm-12.5h" and step["action"] == "read":
+            r.clock.now += research.H
+        return request(self, run_id, step)
+
+    monkeypatch.setattr(research.Runner, "request", late)
+    assert r.run({"S1", "S5"}) == 0
+    s5 = section((tmp_path / "run" / "REPORT.md").read_text(), "S5")
+    assert (
+        "planned 12.5h: prewarmed entry read at 13.5 h [no read, write], normal write (S1, 55k) read at 12.5 h "
+        "[no read, write] (not counted: the same outcome more than 0.25 h apart)." in s5
+    )
+    assert "3 of 4 planned delays agree" in s5 and "inconclusive" in s5 and "matched" not in s5
+
+
+def test_prewarmed_entries_that_die_sooner_than_normal_writes_do_not_match(tmp_path: Path, monkeypatch):
+    # A fake whose prewarmed entries live 12 h while ordinary writes live 13.1 h: at 12.5 h only S1 hits.
+    r = natural_lifetime_runner(tmp_path / "run", monkeypatch, 13.1, read_extends=False)
+    shift_prewarm(r, -1.1)
     assert r.run({"S1", "S5"}) == 0
     s5 = section((tmp_path / "run" / "REPORT.md").read_text(), "S5")
     assert (

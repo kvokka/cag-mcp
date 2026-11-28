@@ -279,6 +279,7 @@ class Runner:
         self.prices = prices
         self.spent = 0.0
         self._lock = threading.Lock()  # the parallel copies of S7 add to `spent` at once
+        self.keeps_cache = False  # only a dry run's schedule persists the fake's cache; a smoke check never does
 
     @property
     def state_path(self) -> Path:
@@ -286,6 +287,7 @@ class Runner:
 
     def load_or_create(self, scenarios: set[str]) -> dict[str, Any]:
         """The saved schedule, reconciled with the records: a step with a record is done and its cost is spent."""
+        self.keeps_cache = self.dry_run
         if self.state_path.is_file():
             state = json.loads(self.state_path.read_text())
             mode = {True: "a dry run", False: "a live run"}
@@ -321,7 +323,7 @@ class Runner:
     def keep_fake_cache(self) -> None:
         """A dry run keeps the fake's cache beside the journal after every request, so a resumed process reads the
         entries the last one wrote (and those of a request it lost) instead of an empty cache."""
-        if not (self.dry_run and hasattr(self.client, "dump")):
+        if not (self.keeps_cache and hasattr(self.client, "dump")):
             return
         with self._lock:
             self.run_dir.mkdir(parents=True, exist_ok=True)
@@ -757,6 +759,8 @@ def _prewarm(records: list[dict[str, Any]]) -> list[str]:
             kind, line = "unusable", line + " (not counted: a request was sent again after an interrupted attempt)."
         elif not (_wrote(records, pw) and _wrote(records, c)) or _age(pw) is None or _age(c) is None:
             kind, line = "unusable", line + " (not counted: no billed original write was recorded)."
+        elif bool(pw["usage"]["cached"]) == bool(c["usage"]["cached"]) and abs(_age(pw) - _age(c)) > COMPARABLE_H:
+            kind, line = "unusable", line + f" (not counted: the same outcome more than {COMPARABLE_H:g} h apart)."
         elif bool(pw["usage"]["cached"]) == bool(c["usage"]["cached"]):
             kind, line = "agree", line + ": agree."
         elif _age(hit) >= _age(miss):

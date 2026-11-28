@@ -155,6 +155,7 @@ def test_server_starts_under_uv_over_stdio(project, env, tmp_path):
         | {
             "CLAUDE_PROJECT_DIR": str(project),
             "CAG_MCP_PROVIDER": "fake",
+            "UV_OFFLINE": "1",  # dependencies are installed already; the server must start without network
             "CAG_MCP_STATE_DIR": str(tmp_path / "state"),
             "XDG_CONFIG_HOME": env["XDG_CONFIG_HOME"],
         },
@@ -165,9 +166,10 @@ def test_server_starts_under_uv_over_stdio(project, env, tmp_path):
             tools = await client.list_tools()
             resources = await client.list_resources()
             answer = await client.call_tool("ask", {"question": "Who approves a hotfix?"})
-            return tools, resources, answer
+            return client.protocol_version, tools, resources, answer
 
-    tools, resources, answer = anyio.run(main)
+    version, tools, resources, answer = anyio.run(main)
+    assert version == "2026-07-28"
     assert {t.name for t in tools.tools} == {"ask", "status", "rebuild"}
     assert len(resources.resources) == 2
     assert "docs/release.md:3-3" in text(answer)

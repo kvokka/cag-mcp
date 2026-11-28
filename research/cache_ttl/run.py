@@ -512,11 +512,14 @@ def _write_span(
     """The call boundaries (dispatch, return) of the request that wrote the entry this step reads: this step's own
     `span` for a step that writes (unless its usage shows that it only read an entry and wrote nothing, like a
     prewarm of a live entry), else those of the latest earlier request of the probe that billed a write of the same
-    prefix (a read that missed writes the entry again), else of any prefix of the probe (S4 never writes the short
-    prefix on its own), else None: no write was observed (it failed, or its response carried no usage), so the age of
-    what this step reads is unknown. The write happened somewhere within those boundaries."""
+    prefix (a read that missed writes the entry again) that reached as far as any of them (a write of fewer tokens
+    left the entry at the breakpoint as it was), else of any prefix of the probe (S4 never writes the short prefix on
+    its own), else None: no write was observed (it failed, or its response carried no usage), so the age of what this
+    step reads is unknown. The write happened somewhere within those boundaries."""
     writes = [r for r in records if r["probe"] == step["probe"] and r.get("usage", {}).get("written")]
     same = [r for r in writes if r["prefix_key"] == prefix_key(step)]
+    reach = max((r["usage"]["cached"] + r["usage"]["written"] for r in same), default=0)
+    same = [r for r in same if r["usage"]["cached"] + r["usage"]["written"] >= reach]
     usage = (result or {}).get("usage")
     if step["action"] == "parallel" or (
         step["action"] in ("write", "prewarm") and not (usage and usage["cached"] and not usage["written"])

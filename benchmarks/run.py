@@ -901,7 +901,8 @@ def write_report(out: Path, corpus: Path, rows: list, overlay: list, systems: li
         text += (
             "## Overlay degradation (cag-mcp on gpt-6-luna)\n\nChanged % is measured on the selected files of the "
             "copy. Level 0 is the base; a later row counts as measured from the cached base when it answered from the "
-            "level-0 snapshot, sent an overlay and read the provider cache. File hit, lines overlap and verified "
+            "level-0 snapshot, sent an overlay and read the whole cached base (at least the prefix tokens level 0 "
+            "wrote or read). File hit, lines overlap and verified "
             "citations of an edited level count only those measured rows (`n/a` when there are none); overlay.jsonl "
             "keeps every row.\n\n"
         )

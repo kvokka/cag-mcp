@@ -1418,3 +1418,12 @@ def test_a_partial_tail_write_neither_rebills_nor_shrinks_the_prefix():
     lines = [x for x in research.implications("S6", [write, rewrote, read]) if x.startswith("tail")]
     assert "the prefix was billed again as a write within the documented minimum" in lines[0]
     assert "the prefix was not billed again as a write" in lines[1]
+
+
+def test_a_partial_rewrite_does_not_date_the_entry_at_the_breakpoint():
+    step = {"probe": "S6", "prefix": [["S6", 55_000]], "action": "tail"}
+    write = rec("S6", "write", 0, written=55_000, done_ts=START + 60)
+    partial = rec("S6", "tail", 1, written=1_024)  # wrote 1,024 tokens: the 55,000-token entry is still the write's
+    assert research._write_span([write, partial], step, (0, 0)) == (START, START + 60)
+    partial["usage"] |= {"cached": 1_024, "written": 53_976}  # read the start and wrote up to the breakpoint
+    assert research._write_span([write, partial], step, (0, 0)) == (partial["actual_ts"], partial["actual_ts"])

@@ -356,7 +356,8 @@ journal, saved after every request of the schedule (a `--smoke --dry-run` in the
 so a resumed process continues the virtual clock and reads the entries the
 stopped one wrote, without sending or charging its requests again. Late steps run as soon as the process is back; every
 record carries the planned and the actual UTC time and the hours since the actual write of the cache entry it
-reads (a read that missed and wrote the entry again counts as a write; a write or prewarm step whose usage shows
+reads (a read that missed and wrote the entry again counts as a write, unless it wrote fewer tokens than an earlier
+write of the prefix reached, which leaves the entry at the breakpoint as it was; a write or prewarm step whose usage shows
 that it only read a live entry and wrote nothing is dated from the earlier write it read). That age is unavailable (`n/a` in the
 table) when no write of the probe was observed, for example when the write failed or its response carried no
 `usage`. Every record also carries its call boundaries, `sent_ts` and `done_ts`, read from the run

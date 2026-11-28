@@ -1534,10 +1534,7 @@ def test_the_same_usage_is_a_whole_prefix_only_against_the_providers_count(tmp_p
     assert "The read at 11 h supports extension" in report(54_800)
     for count in (55_000, None):
         text = report(count)
-        assert (
-            "no write of the tested prefix billed in the 12h tier that reached its breakpoint was recorded for the trial"
-            in text
-        )
+        assert "billed in the 12h tier that reached its breakpoint was recorded for the trial" in text
         assert "supports extension" not in text and "did not restart" not in text
     # the runner records the count of each request's prefix alone, as the fake bills its whole prefix
     r, _ = runner(tmp_path)

@@ -89,7 +89,7 @@ could redirect the docs and your key to its own endpoint.
 
 | Key | Default | Environment variable | Meaning |
 |---|---|---|---|
-| `provider` | `openai` | `CAG_MCP_PROVIDER` | only `openai` is implemented; `fake` is an offline test double that quotes the best-matching line |
+| `provider` | `openai` | `CAG_MCP_PROVIDER` | only `openai` is implemented; `fake` is an offline test double that quotes the best-matching line of the snapshot as the overlay changes it (diffs applied, deleted files dropped) |
 | `api_key` | none | `CAG_MCP_API_KEY` | API key. Order: `CAG_MCP_API_KEY`, then the user file, then `OPENAI_API_KEY` |
 | `url` | `https://api.openai.com/v1` | `CAG_MCP_URL` | API base URL |
 | `model` | `gpt-6-luna` | `CAG_MCP_MODEL` | answering model |
@@ -173,7 +173,9 @@ read `CAG_MCP_API_KEY` / `OPENAI_API_KEY` and `CAG_MCP_URL` only.
   corpus are read again after the provider has replied, so an edit made while the question was in flight is seen.
   A quote that cannot be found, a path outside the corpus, or a file that is gone, not UTF-8 or reached through a
   symlink is returned marked unverified with the quote and no lines; it is never dropped and never given invented
-  lines.
+  lines. In the prompt every path sits in a `path="..."` attribute with `&` written as `&amp;` and `"` as `&quot;`;
+  a cited path is read back by reversing exactly that, so `R&amp;D.md` is the file `R&D.md` and
+  `R&amp;amp;D.md` the file `R&amp;D.md`, and only then looked up among the selected files.
 - **`status(corpus?)`**: for the named corpus, or, with no argument, for every corpus of the project file in name
   order: the file count and estimated tokens, skipped (non-UTF-8) files, the snapshot
   a question would use now with its age and predicted cache expiry, the overlay size against both limits, the last
@@ -212,8 +214,9 @@ byte), `manifest.json` (paths, content hashes and byte ranges in the prefix, the
 - **Selection.** Inside git with `respect_gitignore = true`: tracked files that match `include` and not `exclude`,
   read from the working tree (a tracked file deleted from disk is treated as deleted). With
   `respect_gitignore = false`, or outside git: files on disk by the same masks, skipping `.git` (a directory, or
-  the `.git` pointer file of a worktree). The server's own state (`<state_dir>/<repo-id>/`) is never selected, even
-  when `state_dir` lies inside the project and a mask such as `**/*` would match it. A file that is a
+  the `.git` pointer file of a worktree). The server's own state (`<state_dir>/<repo-id>/` for the resolved
+  `state_dir` of every corpus in the project file) is never selected by any corpus, even when a `state_dir` lies
+  inside the project and a mask such as `**/*` would match it. A file that is a
   symlink, or that lies under a symlinked directory, is skipped: it could lead outside the project. Files that are not valid UTF-8 are skipped and listed in `status`, also when nothing else is selected.
 - **The overlay** is one cumulative difference between a snapshot and the files of the asking checkout, recomputed
   on every question from the manifest; there is no watcher. Per changed file a unified diff, or the whole new file
@@ -225,8 +228,9 @@ byte), `manifest.json` (paths, content hashes and byte ranges in the prefix, the
   question are later messages, after the breakpoint, so every question on a snapshot reads the same cache entry.
   The implicit breakpoint is not used: it would sit after the question.
 - **Which snapshot answers a question.** Among the snapshots of the configured model whose cache the ledger
-  predicts alive, the one with the smallest overlay for this checkout; if that overlay is within both limits it is
-  used. Otherwise (no live snapshot, every overlay over a limit, or the overlay disabled and anything changed) a new
+  predicts alive, each is held to both limits measured against its own prefix, and the one with the smallest overlay
+  among those within them is used, so a larger snapshot whose overlay fits wins over a smaller one whose overlay
+  does not. Otherwise (no live snapshot, every overlay over a limit of its snapshot, or the overlay disabled and anything changed) a new
   snapshot is built from this checkout and used with an empty overlay. When no cache is predicted alive but a
   stored snapshot has exactly this checkout's files, its stored prefix is used instead of rendering the same one
   again.
@@ -321,7 +325,10 @@ Every time point uses its own prefix, made unique by a salt at its very start. E
 boundaries with explicit breakpoints: S3 writes the short prefix, then the long one with breakpoints at both ends;
 S4 writes the long prefix in one piece and never the short one on its own; each canary read carries one breakpoint
 at the end of its own prefix. S3 and S4 each have two arms: A asks the short and the long prefix at the same time T,
-B asks the short prefix at 11 h and the long one at 13 h and 23 h.
+B asks the short prefix at 11 h and the long one at 13 h or 23 h. The extension questions (S2 and the B arms) run
+one trial per end point (13 h, 23 h), each on its own salt: the write(s), the read at 11 h, one terminal read. Each
+trial has a control on its own salt with the same writes and the terminal read alone, so no other request touches
+either entry before its terminal read.
 
 The schedule is persisted in `schedule.json`. Before a step's requests go out, a `pending` line with the guard's
 worst-case estimate is appended to `records.jsonl`; after them, one record per copy (S7 sends five). On restart the
@@ -343,21 +350,24 @@ when the estimate is above 272,000 input tokens. A model without built-in prices
 request is one transport attempt (the client is built with `max_retries = 0`, so the SDK never resends a request
 the guard did not reserve). A failed request that may have reached the provider, such as a timeout or a 5xx, is
 charged at its worst-case estimate, in the running spend and in its record, so a resume keeps the charge; only a
-4xx refusal counts as unbilled. `--scenarios S1,S7` runs a subset; `--model` picks the model.
+4xx refusal counts as unbilled. A response without `usage` (the SDK allows it) is charged the same way and recorded
+as an error: it is no cache observation. `--scenarios S1,S7` runs a subset; `--model` picks the model.
 
 The report has a table per scenario (breakpoints, planned and actual time, hours after the write, result, input,
 cached, written and output tokens, estimated cost with its price tier) and states what was measured and what it
 implies for warm-up, derived from the records. A conclusion needs its controls: that a read extends an entry (S2,
-and the B arms of S3 and S4) is stated only when the read planned at 11 h hit and a later read of the original
-write (no read in between that missed and wrote the entry again) hit at an age A past the minimum TTL, while a
-control entry without a read in between had already missed at an age between the minimum TTL and A and no control
-hit at A or later. The controls have the same size and breakpoint topology: the S1 reads of 55k for S2, the long
-reads of the same scenario's A arm for S3 B and S4 B. A control that lived as long gives "does not show"; anything
-else is reported as observed and the extension as inconclusive, since an entry that simply lives longer than the
-minimum gives the same hits. S5 pairs each prewarm read with the S1 read of the same planned delay and
+and the B arms of S3 and S4) is stated only when, at an end point, the trial's read at 11 h hit (without writing
+the entry again), its terminal read past the minimum TTL read most of its input from the cache (the whole long
+prefix, not only the short start before an earlier breakpoint), and its control's terminal read, at an actual age
+within 0.25 h of the trial's, did not; and no end point contradicts it. A control that lived as long gives "does
+not show"; a trial whose terminal read missed less than one minimum TTL after the read at 11 h gives "did not keep
+the entry"; anything else (a missing or failed control, ages further apart, a miss a full TTL after the read) is
+reported as observed and the extension as inconclusive, since an entry that simply lives longer than the minimum
+gives the same hits. S5 pairs each prewarm read with the S1 read of the same planned delay and
 shows both actual delays; S6 says when a tail request neither read nor wrote the cache; S7 reports how many copies
 succeeded and how many of those billed a write, including none, claims that the provider serialized the cold start
-only when every copy succeeded, and says when its parallel step was sent again after an interrupted attempt (then it need not be a cold start). S8 lists the usage of the request above 272,000 input tokens and the
+only when every copy succeeded on a first attempt; when its parallel step was sent again after an interrupted
+attempt it says so (then it need not be a cold start) and gives the count without any inference. S8 lists the usage of the request above 272,000 input tokens and the
 documented tier it was estimated at. The header gives the run's date and time in UTC, the mode, and the versions
 of cag-mcp, `openai`, `mcp`, Python, uv and Claude Code. A dry-run report is marked as such; its numbers come from
 the fake client and are not provider data.

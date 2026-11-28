@@ -240,3 +240,22 @@ def test_the_fake_applies_a_small_diff_so_a_replaced_fact_is_quoted_and_verified
     assert reply["snapshot"] == first["snapshot"] and reply["overlay_bytes"] > 0
     assert "4321" in reply["answer"] and "1234" not in reply["answer"]
     assert reply["citations"][0]["quote"] == "Port is 4321." and reply["citations"][0]["verified"]
+
+
+def test_an_in_project_state_dir_is_never_part_of_the_corpus(project, env, fake, clock):
+    write(project, {".cag-mcp.toml": '[corpus.default]\ninclude = ["**/*"]\nrespect_gitignore = false\n'})
+    eng = Engine(
+        project, env=env | {"CAG_MCP_STATE_DIR": str(project / ".state")}, client_factory=lambda s: fake, clock=clock
+    )
+    replies = [eng.answer("How do I install?") for _ in range(3)]
+    assert len({r["snapshot"] for r in replies}) == 1 and len(store.snapshots(corpus_dir(eng))) == 1
+    assert all(r["usage"].cached > 0 for r in replies[1:]) and all(r["overlay_bytes"] == 0 for r in replies)
+    assert not any(p.startswith(".state/") for p in eng._select(eng._config().corpora["default"]).files)
+    assert len({c["input"][0]["content"][0]["text"] for c in fake.calls}) == 1
+
+
+def test_status_lists_skipped_files_when_nothing_else_is_selected(project, engine):
+    write(project, {".cag-mcp.toml": '[corpus.default]\ninclude = ["bad.md"]\n', "bad.md": b"\xff\xfe\x00bad"})
+    commit(project, "bad")
+    text = engine.status()
+    assert "selects no files" in text and "skipped (not UTF-8): bad.md" in text

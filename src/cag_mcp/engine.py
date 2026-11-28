@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -99,9 +100,17 @@ class Engine:
             self._clients[key] = self.client_factory(s)
         return self._clients[key]
 
-    def _select(self, s: Settings) -> Selection:
-        sel = select(self.project_root, s.include, s.exclude, s.respect_gitignore)
-        if not sel.files:
+    def _select(self, s: Settings, require: bool = True) -> Selection:
+        """The corpus's files, never the server's own state (snapshots, ledgers) when state_dir is in the project."""
+        exclude = s.exclude
+        try:
+            state = self._cdir(s).parent.resolve().relative_to(self.project_root.resolve())
+        except ValueError:
+            pass
+        else:  # glob characters of the directory name match only themselves
+            exclude += (re.sub(r"([*?\[])", r"[\1]", state.as_posix()) + "/**",)
+        sel = select(self.project_root, s.include, exclude, s.respect_gitignore)
+        if require and not sel.files:
             raise CorpusError(f"corpus `{s.name}` selects no files; check include/exclude in {PROJECT_FILE}")
         return sel
 
@@ -265,10 +274,12 @@ class Engine:
         now = self.clock()
         out = [f"## corpus `{s.name}`", f"model: {s.model}, cache_ttl: {s.cache_ttl}"]
         warnings: list[str] = []
-        try:
-            sel = self._select(s)
-        except CorpusError as e:
-            return "\n".join(out + [f"error: {e}"])
+        sel = self._select(s, require=False)
+        skipped = ["skipped (not UTF-8): " + ", ".join(sel.skipped)] if sel.skipped else []
+        if not sel.files:
+            return "\n".join(
+                out + [f"error: corpus `{s.name}` selects no files; check include/exclude in {PROJECT_FILE}"] + skipped
+            )
         nbytes = sum(len(t.encode()) for t in sel.files.values())
         with store.corpus_lock(self._cdir(s)):  # read-only, but cleanup must not run between inventory and choose
             inventory = self.inventory(s)
@@ -278,8 +289,7 @@ class Engine:
         ratio = measured[-1] if measured else store.DEFAULT_BYTES_PER_TOKEN
         est = _tokens(nbytes, ratio)
         out.append(f"files: {len(sel.files)}, about {est:,} tokens ({ratio:.2f} bytes per token)")
-        if sel.skipped:
-            out.append("skipped (not UTF-8): " + ", ".join(sel.skipped))
+        out += skipped
         if est > s.max_input_tokens:
             warnings.append(f"the corpus is over max_input_tokens ({s.max_input_tokens:,}); questions will fail")
         elif est > s.long_prompt_tokens:

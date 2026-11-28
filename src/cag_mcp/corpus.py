@@ -71,7 +71,7 @@ def _disk_files(root: Path) -> list[str]:
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d != ".git"]
         rel = Path(dirpath).relative_to(root)
-        paths += [(rel / f).as_posix() for f in filenames]
+        paths += [(rel / f).as_posix() for f in filenames if f != ".git"]  # a worktree's `.git` pointer file
     return paths
 
 

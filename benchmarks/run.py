@@ -11,9 +11,11 @@ Edits file for the overlay degradation run (--edits), one JSON object per line:
      "question": "a question about the changed fact", "anchor": "verbatim text of the new fact"}
 
 The corpus is never modified in place: every system works on a temporary copy that holds only the selected regular
-files. The Claude systems (grep agent, judge) run `claude -p` read-only in that copy: built-in tools limited to
-Read, Grep and Glob, no MCP servers, `dontAsk` permission mode (anything that would prompt, such as a read outside
-the copy, is denied), and JSON output validated against a schema.
+files, never a `.claude/` directory or the generated `.cag-mcp.toml`. The Claude systems (grep agent, judge) run
+`claude -p` read-only in that copy: restricted mode (file tools confined to the copy, no user, project or local
+settings), safe mode (no hooks, CLAUDE.md, skills, plugins or other customizations; normal authentication), built-in
+tools limited to Read, Grep and Glob, no MCP servers, `dontAsk` permission mode, and JSON output validated against a
+schema.
 """
 
 from __future__ import annotations
@@ -52,6 +54,8 @@ SYSTEMS = (
 LABELS = {"naive-vector:gpt-6-luna": "naive vector baseline (gpt-6-luna)"}
 OVERLAY_LEVELS = (0, 5, 10, 25, 50)
 QUESTION_TYPES = ("direct", "paraphrased", "multi", "unanswered")
+# Never part of the measured corpus or its copy: Claude Code settings and hooks, and the file the harness generates.
+BENCH_EXCLUDE = ("**/.claude/**", ".cag-mcp.toml")
 CITE_PROMPT = (
     "Answer the question from the documentation in the current directory, briefly. Each citation's path is "
     "relative to the current directory and its quote is a short verbatim excerpt of that file. Set answered to "
@@ -90,7 +94,7 @@ def validate_questions(questions: list[dict[str, Any]]) -> None:
 def copy_corpus(corpus: Path, into: Path, include: list[str]) -> Path:
     """A temporary copy of the selected regular files only: no symlinks, no `.claude/` settings or hooks."""
     target = into / "corpus"
-    for rel, text in select(corpus, tuple(include), (), respect_gitignore=False).files.items():
+    for rel, text in select(corpus, tuple(include), BENCH_EXCLUDE, respect_gitignore=False).files.items():
         (target / rel).parent.mkdir(parents=True, exist_ok=True)
         (target / rel).write_bytes(text.encode())
     return target
@@ -160,7 +164,7 @@ class Systems:
         """`corpus` is the temporary copy made by copy_corpus."""
         self.workdir, self.corpus, self.include = workdir, corpus, include
         self.client, self.claude, self.key = client, claude, key
-        self.files = select(corpus, tuple(include), (), respect_gitignore=False).files
+        self.files = select(corpus, tuple(include), BENCH_EXCLUDE, respect_gitignore=False).files
         self._engines: dict[str, Engine] = {}
         self._chunks: list[dict[str, Any]] | None = None
 
@@ -169,7 +173,8 @@ class Systems:
         if key not in self._engines:
             root = root or self.corpus
             (root / ".cag-mcp.toml").write_text(
-                extra_toml + f"[corpus.default]\ninclude = {json.dumps(self.include)}\n"
+                extra_toml
+                + f"[corpus.default]\ninclude = {json.dumps(self.include)}\nexclude = {json.dumps(BENCH_EXCLUDE)}\n"
             )
             env = {
                 "HOME": str(self.workdir),
@@ -250,20 +255,22 @@ class Systems:
             claude_args(CLAUDE_MODELS[which], provider.ANSWER_SCHEMA), self.corpus, CITE_PROMPT + question
         )
         answer = structured(out)
-        if not isinstance(answer.get("answer"), str) or not isinstance(answer.get("citations"), list):
+        cites = answer.get("citations")
+        if not (
+            isinstance(answer.get("answer"), str)
+            and isinstance(answer.get("answered"), bool)
+            and isinstance(cites, list)
+            and all(
+                isinstance(c, dict) and isinstance(c.get("path"), str) and isinstance(c.get("quote"), str)
+                for c in cites
+            )
+        ):
             raise ClaudeError("the grep agent's structured output does not match the answer schema")
         usage = out.get("usage") or {}
         return {
             "answer": answer["answer"],
-            "answered": bool(answer.get("answered", True)),
-            "citations": citations.resolve(
-                [
-                    {"path": str(c.get("path", "")), "quote": str(c.get("quote", ""))}
-                    for c in answer["citations"]
-                    if isinstance(c, dict)
-                ],
-                self.files.get,
-            ),
+            "answered": answer["answered"],
+            "citations": citations.resolve([{"path": c["path"], "quote": c["quote"]} for c in cites], self.files.get),
             "tokens": {
                 "uncached": usage.get("input_tokens", 0),
                 "cached": usage.get("cache_read_input_tokens", 0),
@@ -290,6 +297,8 @@ def claude_args(model: str, schema: dict[str, Any]) -> list[str]:
         "json",
         "--json-schema",
         json.dumps(schema),
+        "--restricted",  # file tools confined to the working directory; only managed settings and --settings load
+        "--safe-mode",  # no hooks, CLAUDE.md, skills, plugins, agents or other customizations; authentication as usual
         "--tools",  # the only built-in tools available: no Bash, Edit, Write or web tools
         "Read,Grep,Glob",
         "--permission-mode",  # every call that would prompt is denied, e.g. a read outside the working directory
@@ -387,9 +396,9 @@ def judge(claude: ClaudeRunner, corpus: Path, files: dict[str, str], q: dict[str
         )
     )
     verdict = structured(claude(claude_args(JUDGE_MODEL, JUDGE_SCHEMA), corpus, prompt))
-    if not isinstance(verdict.get("correct"), bool):
-        raise ClaudeError("the judge's structured output has no boolean `correct`")
-    return {"correct": verdict["correct"], "reasoning": str(verdict.get("reasoning", ""))}
+    if not isinstance(verdict.get("correct"), bool) or not isinstance(verdict.get("reasoning"), str):
+        raise ClaudeError("the judge's structured output does not match its schema")
+    return {"correct": verdict["correct"], "reasoning": verdict["reasoning"]}
 
 
 def adjudicate(gold: dict[str, Any], result: dict[str, Any]) -> dict[str, Any] | None:
@@ -400,6 +409,10 @@ def adjudicate(gold: dict[str, Any], result: dict[str, Any]) -> dict[str, Any] |
     if gold["type"] == "unanswered" and result.get("answered"):
         gold["type"] = "answered-by-adjudication"
         change["note"] = "the golden set said unanswered; the judge accepted the answer"
+    elif gold["type"] not in ("unanswered", "answered-by-adjudication") and not result.get("answered"):
+        gold["type"], gold["expected"] = "unanswered", []  # scored as an abstention question from now on
+        change["note"] = "the golden set expected an answer; the judge accepted the abstention"
+        return change
     if added and gold["type"] != "unanswered":
         gold["expected"] += added
         change["added"] = added
@@ -504,8 +517,8 @@ def run_overlay(
 
     `work` is the directory of the question run: the copy is recreated at the same path with the same state
     directory, so the snapshot and cache that the measured questions wrote (or else level 0's own questions on the
-    unchanged copy) are the base, and the ledger knows them. Every later level answers from that snapshot with the
-    edits in the overlay. There is no warm-up call.
+    unchanged copy) are the base, and the ledger knows them. Every later level should answer from that snapshot with
+    the edits in the overlay; check_overlay records each row that does not. There is no warm-up call.
     """
     rows = []
     for level in OVERLAY_LEVELS:
@@ -539,9 +552,50 @@ def run_overlay(
                 }
                 | score(q, r, expected_ranges(q, files))
             )
+    check_overlay(rows)
     with (out / "overlay.jsonl").open("w") as f:
         f.writelines(json.dumps(r) + "\n" for r in rows)
     return rows
+
+
+def check_overlay(rows: list[dict]) -> list[str]:
+    """Why the run cannot measure cached overlays, if it cannot; marks each later row `overlay_measured`.
+
+    A later row measures an overlay only when level 0 succeeded on one snapshot that the provider cache holds, and
+    the row answered from that snapshot, sent an overlay and read the cache.
+    """
+    level0 = [r for r in rows if r["level"] == 0]
+    ok0 = [r for r in level0 if "error" not in r]
+    problems = []
+    if not level0 or len(ok0) < len(level0):
+        problems.append("a level-0 request failed, so there is no measured base")
+    if len({r["snapshot"] for r in ok0}) > 1:
+        problems.append("level 0 answered from several snapshots")
+    if ok0 and not any(r["tokens"]["cached"] or r["tokens"]["written"] for r in ok0):
+        problems.append(
+            "level 0 neither wrote nor read the provider cache (is the corpus below the provider's cache minimum?)"
+        )
+    base = None if problems or not ok0 else ok0[0]["snapshot"]
+    for r in rows:
+        if r["level"] == 0:
+            continue
+        why = []
+        if "error" in r:
+            why.append("the request failed")
+        elif base is None:
+            why.append("no cached level-0 base")
+        else:
+            if r["snapshot"] != base:
+                why.append("answered from another snapshot than the level-0 base")
+            if not r["overlay_bytes"]:
+                why.append("no overlay was sent")
+            if not r["tokens"]["cached"]:
+                why.append("nothing was read from the provider cache")
+        r["overlay_measured"] = not why
+        r.pop("not_measured", None)
+        if why:
+            r["not_measured"] = "; ".join(why)
+    return problems
 
 
 # --- report ------------------------------------------------------------------------------------------------------
@@ -647,17 +701,23 @@ def write_report(out: Path, corpus: Path, rows: list, overlay: list, systems: li
     if overlay:
         text += (
             "## Overlay degradation (cag-mcp on gpt-6-luna)\n\nChanged % is measured on the selected files of the "
-            "copy. Level 0 builds the snapshot; every later level answers from it with an overlay.\n\n"
-            "| level % | changed % | questions | errors | file hit | lines overlap | verified citations |\n"
-            "|---|---|---|---|---|---|---|\n"
+            "copy. Level 0 is the base; a later row counts as measured from the cached base when it answered from the "
+            "level-0 snapshot, sent an overlay and read the provider cache.\n\n"
+        )
+        if problems := check_overlay(overlay):
+            text += "**This run could not measure cached overlays:** " + "; ".join(problems) + ".\n\n"
+        text += (
+            "| level % | changed % | questions | errors | from cached base + overlay | file hit | lines overlap "
+            "| verified citations |\n|---|---|---|---|---|---|---|---|\n"
         )
         for level in OVERLAY_LEVELS:
             rs = [r for r in overlay if r["level"] == level]
             ratios = [r["verified_ratio"] for r in rs if r["verified_ratio"] is not None]
             verified = f"{100 * sum(ratios) / len(ratios):.0f}%" if ratios else "n/a"
             changed = rs[0]["changed_percent"] if rs else "n/a"
+            measured = "base" if level == 0 else f"{sum(1 for r in rs if r.get('overlay_measured'))}/{len(rs)}"
             text += (
-                f"| {level} | {changed} | {len(rs)} | {sum(1 for r in rs if 'error' in r)} "
+                f"| {level} | {changed} | {len(rs)} | {sum(1 for r in rs if 'error' in r)} | {measured} "
                 f"| {_pct([r['file_hit'] for r in rs])} | {_pct([r['line_overlap'] for r in rs])} | {verified} |\n"
             )
     report = out / "REPORT.md"

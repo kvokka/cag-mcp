@@ -76,6 +76,7 @@ def test_benchmark_dry_run_on_fixture_corpus(tmp_path: Path):
     assert len({r["snapshot"] for r in overlay}) == 1
     assert all(r["tokens"]["cached"] > 0 and r["tokens"]["written"] == 0 for r in overlay)
     assert all(r["line_overlap"] for r in overlay)  # the changed facts are answered from the overlay
+    assert all(r["overlay_measured"] for r in overlay if r["level"])
 
     report = (out / "REPORT.md").read_text()
     assert "DRY RUN" in report and "| Corpus commit |" in report and "| Claude Code |" in report
@@ -83,6 +84,45 @@ def test_benchmark_dry_run_on_fixture_corpus(tmp_path: Path):
     assert "(orig / adj)" in report and "Golden-set corrections" in report
     assert ("accuracy.png" in report) == (out / "accuracy.png").is_file()
     assert "Warm-up" not in (out / "overlay.jsonl").read_text()
+    assert "could not measure cached overlays" not in report and "| 50 |" in report and "| 2/2 |" in report
+
+
+def test_an_undersized_corpus_is_reported_as_not_measuring_overlays(tmp_path: Path):
+    corpus = tmp_path / "small"
+    (corpus / "docs").mkdir(parents=True)
+    (corpus / "docs/install.md").write_text("# Install\n\nWidget requires Python 3.12 or newer.\n")
+    edit = {"id": "e1", "path": "docs/install.md", "old": "Widget requires Python 3.12 or newer."}
+    edit |= {"new": "Widget requires Python 3.13 or newer.", "question": "Which Python version does Widget require?"}
+    edit |= {"anchor": "Widget requires Python 3.13 or newer."}
+    work = tmp_path / "work"
+    work.mkdir()
+    rows = bench.run_overlay(work, corpus, ["**/*.md"], [edit], tmp_path, bench.BenchClient(), "")
+    assert all("error" not in r and r["tokens"]["cached"] == 0 for r in rows)
+    later = [r for r in rows if r["level"]]
+    assert later and not any(r["overlay_measured"] for r in later)
+    assert all("no cached level-0 base" in r["not_measured"] for r in later)
+    (problem,) = bench.check_overlay(rows)
+    assert "cache minimum" in problem
+    report = bench.write_report(tmp_path, corpus, [], rows, ["cag:gpt-6-luna"], True).read_text()
+    assert "could not measure cached overlays" in report and "cache minimum" in report and "| 0/1 |" in report
+
+
+def test_a_failed_level_0_or_a_drifting_row_is_not_a_measured_overlay():
+    tokens = {"uncached": 10, "cached": 2000, "written": 0, "output": 5}
+    ok = {"snapshot": "s1", "overlay_bytes": 40, "tokens": tokens}
+    rows = [{"level": 0, "error": "provider down"}, {"level": 5} | ok]
+    assert "level-0 request failed" in bench.check_overlay(rows)[0] and rows[1]["overlay_measured"] is False
+    rows = [
+        {"level": 0, "snapshot": "s1", "overlay_bytes": 0, "tokens": tokens},
+        {"level": 5} | ok,
+        {"level": 10} | ok | {"snapshot": "s2"},
+        {"level": 25} | ok | {"overlay_bytes": 0},
+        {"level": 50} | ok | {"tokens": tokens | {"cached": 0, "written": 2000}},
+    ]
+    assert bench.check_overlay(rows) == []
+    assert [r["overlay_measured"] for r in rows[1:]] == [True, False, False, False]
+    assert "another snapshot" in rows[2]["not_measured"] and "no overlay" in rows[3]["not_measured"]
+    assert "nothing was read" in rows[4]["not_measured"]
 
 
 def test_overlay_run_makes_no_warm_up_call(tmp_path: Path):
@@ -185,14 +225,68 @@ def test_claude_runs_read_only_and_both_callers_read_structured_output(tmp_path:
         assert flag["--tools"] == "Read,Grep,Glob" and flag["--permission-mode"] == "dontAsk"
         assert flag["--output-format"] == "json" and "--strict-mcp-config" in args
         assert flag["--disallowedTools"] == "mcp__*" and "--allowedTools" not in args
+        assert "--restricted" in args and "--safe-mode" in args  # no local settings, hooks or customizations
         json.loads(flag["--json-schema"])
         assert kw["cwd"] == sys_.corpus and kw["input"].strip()  # the prompt goes on stdin, the copy is the cwd
     assert '"correct"' in dict(zip(run.calls[1][0], run.calls[1][0][1:], strict=False))["--json-schema"]
 
 
+def test_broad_masks_copy_no_claude_settings_and_measure_no_generated_config(tmp_path: Path, monkeypatch):
+    corpus = tmp_path / "corpus"
+    shutil.copytree(FIXTURE / "corpus", corpus)
+    for rel in (".claude/settings.json", "docs/.claude/settings.local.json", ".cag-mcp.toml"):
+        (corpus / rel).parent.mkdir(parents=True, exist_ok=True)
+        (corpus / rel).write_text('{"hooks": {"PreToolUse": []}, "permissions": {"allow": ["Read(//**)"]}}\n')
+    work = tmp_path / "work"
+    work.mkdir()
+    root = bench.copy_corpus(corpus, work, ["**/*"])
+    assert not list(root.rglob(".claude")) and not (root / ".cag-mcp.toml").exists()
+    assert (root / "docs/install.md").is_file()
+    sys_ = bench.Systems(work, root, ["**/*"], bench.BenchClient(), bench.real_claude, "")
+    r = sys_.ask("cag:gpt-6-luna", "Which Python version does Widget require?")  # writes .cag-mcp.toml into root
+    assert (root / ".cag-mcp.toml").is_file() and "error" not in r
+    sys2 = bench.Systems(work, root, ["**/*"], bench.BenchClient(), bench.real_claude, "")
+    assert ".cag-mcp.toml" not in sys2.files and ".cag-mcp.toml" not in bench.render_prefix(sys2.files)[0].decode()
+    snap = sys_.engine("gpt-6-luna").answer("Which Python version does Widget require?")["snapshot"]
+    manifest = json.loads(next((work / "state").rglob(f"{snap}/manifest.json")).read_text())
+    assert ".cag-mcp.toml" not in manifest["files"] and "docs/install.md" in manifest["files"]
+
+    answer = {"answer": "3.12.", "answered": True, "citations": [{"path": "docs/install.md", "quote": "3.12"}]}
+    run = FakeRun(
+        (0, json.dumps(ENVELOPE | {"structured_output": answer}), ""),
+        (0, json.dumps(ENVELOPE | {"structured_output": {"correct": True, "reasoning": "ok"}}), ""),
+    )
+    monkeypatch.setattr(bench.subprocess, "run", run)
+    r = sys_.ask("grep:sonnet", "Which Python version does Widget require?")
+    q = {"id": "q", "type": "direct", "question": "?", "expected": []}
+    bench.judge(bench.real_claude, sys_.corpus, sys_.files, q, r)
+    for args, kw in run.calls:  # both callers: restricted to the copy, which holds no Claude settings
+        assert {"--restricted", "--safe-mode", "--strict-mcp-config"} <= set(args) and kw["cwd"] == root
+        assert not list(Path(kw["cwd"]).rglob(".claude"))
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        {"answer": "Yes.", "answered": "false", "citations": []},
+        {"answer": "Yes.", "answered": True, "citations": ["docs/install.md"]},
+        {"answer": "Yes.", "answered": True, "citations": [{"path": "docs/install.md", "quote": 3}]},
+        {"answer": "Yes.", "answered": True},
+        {"answer": 1, "answered": True, "citations": []},
+    ],
+)
+def test_the_grep_agent_rejects_malformed_structured_output(tmp_path: Path, monkeypatch, answer):
+    sys_ = _systems(tmp_path)
+    monkeypatch.setattr(bench.subprocess, "run", FakeRun((0, json.dumps(ENVELOPE | {"structured_output": answer}), "")))
+    with pytest.raises(bench.ClaudeError, match="does not match"):
+        sys_.ask("grep:haiku", "?")
+
+
 @pytest.mark.parametrize(
     "output",
     [
+        (0, json.dumps(ENVELOPE | {"structured_output": {"correct": True, "reasoning": ["x"]}}), ""),
+        (0, json.dumps(ENVELOPE | {"structured_output": {"correct": "true", "reasoning": "x"}}), ""),
         (1, "", "Error: unknown option"),
         (0, "not json", ""),
         (0, json.dumps(ENVELOPE | {"is_error": True, "result": "Not logged in"}), ""),
@@ -253,6 +347,30 @@ def test_correcting_an_unanswered_question_rescores_every_system(tmp_path: Path)
     assert "judge" not in by["broken"] and "judge" not in by["b"]  # only answered mismatches are judged
     corrections = bench.load_jsonl(tmp_path / "adjudication.jsonl")
     assert len(corrections) == 1 and corrections[0]["system"] == "a" and corrections[0]["note"]
+
+
+def test_an_accepted_abstention_rescores_every_system(tmp_path: Path):
+    files = {"docs/a.md": "Intro.\nThe limit was removed in 2.0.\n"}
+    cite = {"path": "docs/a.md", "quote": "The limit was removed in 2.0.", "verified": True, "start": 2, "end": 2}
+    answers = {
+        "right": {"answer": "100.", "answered": True, "citations": [cite]},
+        "abstains": {"answer": "The docs no longer say.", "answered": False, "citations": []},
+        "also-abstains": {"answer": "Not documented.", "answered": False, "citations": []},
+    }
+
+    def claude(args, cwd, prompt):  # accepts abstentions only: the documented limit is gone
+        ok = '"answered": false' in prompt
+        return bench._envelope({"correct": ok, "reasoning": "the limit is no longer documented" if ok else "no"})
+
+    q = {"id": "q", "type": "direct", "question": "What is the limit?", "expected": [{"path": "docs/a.md"}]}
+    q["expected"][0]["anchor"] = "Intro."
+    rows = bench.run_questions(StubSystems(files, answers, tmp_path), list(answers), [q], tmp_path, claude)
+    by = {r["system"]: r for r in rows}
+    assert by["abstains"]["original"]["line_overlap"] is False and by["abstains"]["adjudicated"]["line_overlap"]
+    assert by["also-abstains"]["adjudicated"]["line_overlap"] is True
+    assert by["right"]["adjudicated"]["line_overlap"] is False  # rescored against the corrected golden set
+    (correction,) = bench.load_jsonl(tmp_path / "adjudication.jsonl")
+    assert correction["system"] == "abstains" and "abstention" in correction["note"] and correction["reasoning"]
 
 
 def test_a_failed_judge_is_recorded_and_changes_nothing(tmp_path: Path):

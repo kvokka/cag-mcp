@@ -422,7 +422,8 @@ uv run benchmarks/run.py --corpus tests/fixtures/bench/corpus \
 
 The questions file is JSONL: `id`, `type` (`direct`, `paraphrased`, `multi`, `unanswered`), `question`, and
 `expected` as a list of `{path, anchor}` where the anchor is verbatim text of the file. The edits file is JSONL:
-`id`, `path`, `old`, `new`, `question` and `anchor` (verbatim text of the new fact). The fixtures in
+`id`, `path`, `old`, `new`, `question` and `anchor` (verbatim text of the new fact). Question ids must be unique:
+a duplicate id stops the run before any system is asked. The fixtures in
 `tests/fixtures/bench/` show both formats.
 
 The corpus is never modified in place. Every system works on a temporary copy that holds only the selected regular
@@ -454,22 +455,31 @@ expected ones (both count only an answer: a reply with `answered` false scores n
 whatever it quotes, and on a question the golden set calls unanswered both mean a correct abstention), the time to answer (the summary gives the median over the successful rows), tokens by kind and the cost, priced per request (including the long-prompt rate
 above 272,000 input tokens). The naive baseline's cost includes its embeddings, priced at the rate of the
 `text-embedding-3-small` model page; the index is embedded once, within its first question, and kept only when every batch succeeded (after a failed batch the next question builds it again). A failed row counts as
-wrong and is left out of time, tokens and cost, so a broken system never looks fast or cheap. The grep agent's cost
+wrong and is left out of time; its tokens and cost are left out too, except the embeddings a naive-baseline row
+billed before it failed (the index it built is reused by the next question, so its cost stays in the comparison).
+A system with no successful row shows `tokens only` instead of a cost, so a broken system never looks fast or cheap. The grep agent's cost
 is the one `claude -p` reports. The benchmark has no spend guard of its own.
 
 Every mismatch goes to a judge (`claude -p` on Opus 5.5): a row with no overlap, or whose `answered` disagrees with
 the golden set (failed rows are never judged). The judge reads the cited lines and decides whether the answer
-is right. An accepted answer updates one shared adjudicated golden set: its verified citations become expected
-sources, a question the golden set called unanswered becomes answerable, and an accepted abstention turns a question
-the golden set called answerable into an unanswered one (its expected sources are kept and count again if
-the judge later accepts an answer to it). Every correction is logged with its
-reasoning in `adjudication.jsonl`; every row of every system is then scored again, so each metric is reported
-twice, against the original and the adjudicated golden set. The report gives the number of corrections, of
-mismatches judged and of judge runs that gave no verdict (a failed judge corrects nothing).
+is right. All verdicts are collected first; then each question of one shared adjudicated golden set is settled from
+every answer the judge accepted for it, so the order of the systems does not matter. An accepted answer adds its
+verified citations that resolve to lines of the corpus as expected sources; a question the golden set called
+unanswered becomes answerable only when such a citation exists. An accepted abstention turns a question the golden
+set called answerable into an unanswered one (its expected sources are kept). When the judge accepted both an answer
+and an abstention for one question, the original answerability stays and the verdicts that contradict it are
+declined. Every accepted answer is logged with its reasoning and its outcome (`changed`, `already` when the golden
+set already said so, or `declined` with the reason) in `adjudication.jsonl`; every row of every system is then
+scored again, so each metric is reported twice, against the original and the adjudicated golden set. The report
+gives the number of mismatches judged, of judge runs that gave no verdict (a failed judge corrects nothing) and of
+accepted answers by outcome.
 
 The overlay degradation run uses cag-mcp on `gpt-6-luna` with both overlay limits off. It applies the scripted
 edits plus whole-line rewrites until 0 / 5 / 10 / 25 / 50% of the selected bytes changed (the report shows the
-measured share), asks about the changed facts and reports accuracy and citation verification per level. There is no
+measured share), asks about the changed facts and reports accuracy and citation verification per level. Padding
+never touches the lines a scripted fact or its anchor occupies, also when the fact spans several lines, and before a
+level is asked every expected anchor (the `old` text at level 0, `anchor` above it) must resolve in that level's copy;
+otherwise the run stops with the edit's id. There is no
 warm-up call: the snapshot and cache written by the measured questions (or by level 0's own questions) are the base,
 and every later level should answer from that snapshot with the edits in the overlay. The harness checks it: level 0
 must succeed on one snapshot that wrote or read the provider cache, and a later row counts as measured only when it

@@ -377,8 +377,13 @@ def test_correcting_an_unanswered_question_rescores_every_system(tmp_path: Path)
     assert by["a"]["adjudicated"]["line_overlap"] is True
     assert "error" in by["broken"] and by["broken"]["adjudicated"]["line_overlap"] is False
     assert "judge" not in by["broken"] and "judge" not in by["b"]  # only answered mismatches are judged
-    corrections = bench.load_jsonl(tmp_path / "adjudication.jsonl")
-    assert len(corrections) == 1 and corrections[0]["system"] == "a" and corrections[0]["note"]
+    log = bench.load_jsonl(tmp_path / "adjudication.jsonl")
+    assert [(v["system"], v["outcome"]) for v in log] == [("a", "changed"), ("c", "already")]
+    assert log[0]["note"] and all(v["reasoning"] for v in log)
+
+
+def accepted_log(out: Path, outcome: str = "changed") -> list[dict]:
+    return [v for v in bench.load_jsonl(out / "adjudication.jsonl") if v["outcome"] == outcome]
 
 
 def test_an_accepted_abstention_rescores_every_system(tmp_path: Path):
@@ -407,11 +412,12 @@ def test_an_accepted_abstention_rescores_every_system(tmp_path: Path):
     assert by["abstains"]["adjudicated"]["line_overlap"]
     assert by["also-abstains"]["adjudicated"]["line_overlap"] is True
     assert by["right"]["adjudicated"]["line_overlap"] is False  # rescored against the corrected golden set
-    (correction,) = bench.load_jsonl(tmp_path / "adjudication.jsonl")
+    (correction,) = accepted_log(tmp_path)
     assert correction["system"] == "abstains" and "abstention" in correction["note"] and correction["reasoning"]
 
 
-def test_an_answer_accepted_after_an_abstention_keeps_the_original_sources(tmp_path: Path):
+@pytest.mark.parametrize("order", [1, -1], ids=["abstention-first", "answer-first"])
+def test_conflicting_answerability_verdicts_keep_the_original_answerability(tmp_path: Path, order: int):
     files = {"docs/a.md": "Intro.\nThe limit is 100.\nSee also: limits.\n"}
     line = {"path": "docs/a.md", "verified": True}
     answers = {
@@ -427,12 +433,56 @@ def test_an_answer_accepted_after_an_abstention_keeps_the_original_sources(tmp_p
         return bench._envelope({"correct": True, "reasoning": "acceptable"})
 
     q = {"id": "q", "type": "direct", "question": "Limit?", "expected": [{"path": "docs/a.md", "anchor": "100."}]}
+    systems = list(answers)[::order]
+    rows = bench.run_questions(StubSystems(files, answers, tmp_path), systems, [q], tmp_path, claude)
+    by = {r["system"]: r for r in rows}
+    assert by["abstains"]["judge"]["correct"] and by["elsewhere"]["judge"]["correct"]
+    assert "judge" not in by["right"] and by["right"]["original"]["line_overlap"]
+    assert by["right"]["adjudicated"]["line_overlap"]  # the golden set stays answerable, its source still counts
+    assert by["elsewhere"]["adjudicated"]["line_overlap"] and not by["abstains"]["adjudicated"]["line_overlap"]
+    log = {v["system"]: v for v in bench.load_jsonl(tmp_path / "adjudication.jsonl")}
+    assert log["abstains"]["outcome"] == "declined" and "both an answer and an abstention" in log["abstains"]["note"]
+    assert log["elsewhere"]["outcome"] == "changed" and log["elsewhere"]["added"][0]["anchor"] == "See also"
+    assert all(v["reasoning"] for v in log.values())
+
+
+def test_an_accepted_answer_without_a_resolvable_citation_leaves_an_unanswered_question_unanswered(tmp_path: Path):
+    files = {"docs/a.md": "Intro.\n"}
+    answers = {
+        "uncited": {"answer": "Yes.", "answered": True, "citations": []},
+        "unverified": {"answer": "Yes.", "answered": True, "citations": [{"path": "docs/a.md", "quote": "No such"}]},
+        "abstains": {"answer": "Not documented.", "answered": False, "citations": []},
+    }
+
+    def claude(args, cwd, prompt):
+        return bench._envelope({"correct": True, "reasoning": "acceptable"})
+
+    q = {"id": "q", "type": "unanswered", "question": "Operator?", "expected": []}
     rows = bench.run_questions(StubSystems(files, answers, tmp_path), list(answers), [q], tmp_path, claude)
     by = {r["system"]: r for r in rows}
-    assert "judge" not in by["right"] and by["right"]["original"]["line_overlap"]
-    assert by["right"]["adjudicated"]["line_overlap"]  # the golden set ends answerable, its source still counts
-    assert by["elsewhere"]["adjudicated"]["line_overlap"] and not by["abstains"]["adjudicated"]["line_overlap"]
-    assert [c["system"] for c in bench.load_jsonl(tmp_path / "adjudication.jsonl")] == ["abstains", "elsewhere"]
+    assert by["abstains"]["adjudicated"]["line_overlap"] and "judge" not in by["abstains"]
+    assert not by["uncited"]["adjudicated"]["line_overlap"] and not by["unverified"]["adjudicated"]["line_overlap"]
+    log = bench.load_jsonl(tmp_path / "adjudication.jsonl")
+    assert [(v["system"], v["outcome"]) for v in log] == [("uncited", "declined"), ("unverified", "declined")]
+    assert all("stays unanswered" in v["note"] for v in log)
+
+
+def test_duplicate_question_ids_are_refused_before_any_system_is_asked(tmp_path: Path):
+    asked = []
+
+    class Recording(StubSystems):
+        def ask(self, system, question):
+            asked.append(question)
+            return super().ask(system, question)
+
+    q = {"type": "direct", "question": "?", "expected": [{"path": "docs/a.md", "anchor": "One."}]}
+    questions = [q | {"id": "q1"}, q | {"id": "dup"}, q | {"id": "dup", "question": "again?"}]
+    with pytest.raises(SystemExit, match="duplicate question ids: dup"):
+        bench.validate_questions(questions)
+    answers = {"a": {"answer": "One.", "answered": True, "citations": []}}
+    with pytest.raises(SystemExit, match="dup"):
+        bench.run_questions(Recording({}, answers, tmp_path), ["a"], questions, tmp_path, bench.fake_claude)
+    assert asked == []
 
 
 def test_a_failed_judge_is_recorded_and_changes_nothing(tmp_path: Path):
@@ -536,3 +586,67 @@ def test_median_latency_is_the_median_of_successful_rows():
         r["adjudicated"] = r["original"]
     (t,) = bench.summary(rows, ["s"])
     assert t["median_seconds"] == 0.5
+
+
+def test_a_failed_answer_keeps_the_embeddings_it_billed_and_stays_out_of_latency(tmp_path: Path):
+    sys_ = _systems(tmp_path)
+    healthy, used = sys_.client.responses.create, []
+    embed = sys_.client.embeddings.create
+
+    def counted(model, input):
+        out = embed(model=model, input=input)
+        used.append(out.usage.prompt_tokens)
+        return out
+
+    def fails_once(**request):
+        if not sys_.client.calls and not getattr(fails_once, "done", False):
+            fails_once.done = True
+            raise openai.OpenAIError("generation failed")
+        return healthy(**request)
+
+    sys_.client.embeddings = type("E", (), {"create": staticmethod(counted)})()
+    sys_.client.responses = type("R", (), {"create": staticmethod(fails_once)})()
+    q = {"id": "q", "type": "direct", "question": "Which Python version does Widget require?", "expected": []}
+
+    def no_judge(args, cwd, prompt):
+        raise bench.ClaudeError("no judge in this test")
+
+    system = "naive-vector:gpt-6-luna"
+    first, second = bench.run_questions(sys_, [system], [q, q | {"id": "q2"}], tmp_path, no_judge)
+    index, q1, q2 = used
+    assert "error" in first and "error" not in second  # the second answer reused the index built for the first
+    assert first["tokens"] == {"embedding": index + q1} and second["tokens"]["embedding"] == q2
+    assert first["cost_usd"] == bench.provider.embedding_cost_usd(index + q1)
+    (t,) = bench.summary([first, second], [system])
+    assert t["tokens"]["embedding"] == index + q1 + q2 and t["errors"] == 1
+    assert t["cost_usd"] == pytest.approx(second["cost_usd"] + first["cost_usd"], abs=1e-6)
+    assert t["median_seconds"] == second["seconds"]
+
+
+def test_padding_keeps_a_multiline_fact_whole_and_a_citation_of_it_overlaps(tmp_path: Path):
+    corpus = tmp_path / "corpus"
+    (corpus / "docs").mkdir(parents=True)
+    filler = "".join(f"Filler line {i} of the limits page.\n" for i in range(40))
+    (corpus / "docs/limits.md").write_text("# Limits\n\nOld limit.\n" + filler)
+    work = tmp_path / "work"
+    work.mkdir()
+    root = bench.copy_corpus(corpus, work, ["**/*.md"])
+    files = bench.select(root, ("**/*.md",), (), False).files
+    edit = {"id": "e", "path": "docs/limits.md", "old": "Old limit.", "new": "New limit.\nIt is 12."}
+    edit |= {"question": "What is the limit?", "anchor": "New limit. It is 12."}
+    new = bench.apply_edits(root, files, [edit], 5)
+    lines = new["docs/limits.md"].splitlines()
+    assert lines[2:4] == ["New limit.", "It is 12."] and any(x.endswith("(revised)") for x in lines)
+    q = {"type": "direct", "expected": [{"path": "docs/limits.md", "anchor": edit["anchor"]}]}
+    expected = bench.expected_ranges(q, new)
+    assert expected == [("docs/limits.md", 3, 4)]
+    cite = {"path": "docs/limits.md", "quote": "New limit. It is 12.", "verified": True, "start": 3, "end": 4}
+    assert bench.score(q, {"answered": True, "citations": [cite]}, expected)["line_overlap"]
+
+
+def test_an_overlay_level_whose_expected_fact_is_missing_is_refused(tmp_path: Path):
+    edit = bench.load_jsonl(FIXTURE / "edits.jsonl")[0] | {"anchor": "Widget requires Python 4."}
+    client = bench.BenchClient()
+    with pytest.raises(SystemExit, match="is not in docs/install.md at the 5% level"):
+        bench.run_overlay(tmp_path, FIXTURE / "corpus", ["**/*.md"], [edit], tmp_path, client, "")
+    assert len(client.calls) == 1  # level 0 only: the 5% level sent nothing

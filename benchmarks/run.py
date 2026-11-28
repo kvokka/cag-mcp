@@ -84,6 +84,9 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def validate_questions(questions: list[dict[str, Any]]) -> None:
+    ids = [q.get("id") for q in questions]
+    if dups := sorted({str(i) for i in ids if ids.count(i) > 1}):  # the golden set is keyed by id
+        raise SystemExit(f"duplicate question ids: {', '.join(dups)}")
     for q in questions:
         missing = {"id", "type", "question", "expected"} - q.keys()
         if missing:
@@ -234,26 +237,32 @@ class Systems:
     def _naive_vector(self, model: str, question: str, k: int = 8, lines_per_chunk: int = 40) -> dict[str, Any]:
         """Deliberately naive: fixed-size line chunks, one embedding each, brute-force cosine, top-k."""
         embed_tokens = 0
-        if self._chunks is None:
-            chunks = []
-            for path, text in self.files.items():
-                lines = text.splitlines()
-                for i in range(0, max(len(lines), 1), lines_per_chunk):
-                    chunks.append({"path": path, "text": "\n".join(lines[i : i + lines_per_chunk])})
-            for i in range(0, len(chunks), 256):
-                batch = chunks[i : i + 256]
-                vecs, n = provider.embed(self.client, [c["text"] or " " for c in batch], api_key=self.key)
-                embed_tokens += n
-                for c, v in zip(batch, vecs, strict=True):
-                    c["vec"] = v
-            self._chunks = chunks  # published only once every batch has its vectors
-        (qv,), n = provider.embed(self.client, [question], api_key=self.key)
-        embed_tokens += n
-        top = sorted(self._chunks, key=lambda c: -_cosine(qv, c["vec"]))[:k]
-        prefix = "Excerpts of the documentation follow; cite the file paths given.\n" + "".join(
-            file_block(c["path"], c["text"]) for c in top
-        )
-        result = self._answer_with(model, prefix, question, {"embedding": embed_tokens})
+        try:
+            if self._chunks is None:
+                chunks = []
+                for path, text in self.files.items():
+                    lines = text.splitlines()
+                    for i in range(0, max(len(lines), 1), lines_per_chunk):
+                        chunks.append({"path": path, "text": "\n".join(lines[i : i + lines_per_chunk])})
+                for i in range(0, len(chunks), 256):
+                    batch = chunks[i : i + 256]
+                    vecs, n = provider.embed(self.client, [c["text"] or " " for c in batch], api_key=self.key)
+                    embed_tokens += n
+                    for c, v in zip(batch, vecs, strict=True):
+                        c["vec"] = v
+                self._chunks = chunks  # published only once every batch has its vectors
+            (qv,), n = provider.embed(self.client, [question], api_key=self.key)
+            embed_tokens += n
+            top = sorted(self._chunks, key=lambda c: -_cosine(qv, c["vec"]))[:k]
+            prefix = "Excerpts of the documentation follow; cite the file paths given.\n" + "".join(
+                file_block(c["path"], c["text"]) for c in top
+            )
+            result = self._answer_with(model, prefix, question, {"embedding": embed_tokens})
+        except Exception as e:  # the index outlives a failure: its row keeps the embeddings billed so far
+            if embed_tokens:
+                cost = provider.embedding_cost_usd(embed_tokens)
+                e.incurred = {"tokens": {"embedding": embed_tokens}, "cost_usd": cost, "embedding_cost_usd": cost}
+            raise
         embed_cost = provider.embedding_cost_usd(embed_tokens)
         cost = None if None in (result["cost_usd"], embed_cost) else result["cost_usd"] + embed_cost
         return result | {"cost_usd": cost, "embedding_cost_usd": embed_cost}
@@ -412,39 +421,85 @@ def judge(claude: ClaudeRunner, corpus: Path, files: dict[str, str], q: dict[str
     return {"correct": verdict["correct"], "reasoning": verdict["reasoning"]}
 
 
-def adjudicate(gold: dict[str, Any], result: dict[str, Any]) -> dict[str, Any] | None:
-    """Update one question of the shared golden set from an answer the judge accepted; the change, if any."""
-    added = [{"path": c["path"], "anchor": c["quote"]} for c in result["citations"] if c.get("verified")]
-    added = [e for e in added if e not in gold["expected"]]
-    change: dict[str, Any] = {}
-    if gold["type"] == "unanswered" and result.get("answered"):
-        gold["type"] = "answered-by-adjudication"
-        change["note"] = "the golden set said unanswered; the judge accepted the answer"
-    elif gold["type"] not in ("unanswered", "answered-by-adjudication") and not result.get("answered"):
-        # scored as an abstention question from now on; the expected sources stay for an answer accepted later
-        gold["type"] = "unanswered"
-        change["note"] = "the golden set expected an answer; the judge accepted the abstention"
-        return change
-    if added and gold["type"] != "unanswered":
-        gold["expected"] += added
-        change["added"] = added
-    return change or None
+def adjudicate(
+    q: dict[str, Any], gold: dict[str, Any], accepted: list[tuple[str, dict, str]], files: dict[str, str]
+) -> list[dict[str, Any]]:
+    """Settle one question of the shared golden set from every answer the judge accepted; one log record each.
+
+    `accepted` holds (system, result, reasoning) for every accepted mismatch of the question, collected before any
+    change, so the outcome does not depend on the order of the systems. When the judge accepted both an answer and an
+    abstention, the original answerability stays and the verdicts that contradict it are declined. An unanswered
+    question becomes answerable only with an expected range that resolves in the corpus.
+    Each record's `outcome`: `changed` (it changed the golden set), `already` (the golden set already says so) or
+    `declined` (it could not be applied, `note` says why).
+    """
+    answerable = q["type"] != "unanswered"
+    conflict = len({bool(r.get("answered")) for _, r, _ in accepted}) > 1
+    records = []
+    for system, result, reasoning in accepted:
+        rec: dict[str, Any] = {"question": q["id"], "system": system, "added": [], "reasoning": reasoning}
+        answered = bool(result.get("answered"))
+        if conflict and answered != answerable:
+            rec |= {
+                "outcome": "declined",
+                "note": "the judge accepted both an answer and an abstention for this "
+                "question; the original answerability stays",
+            }
+        elif not answered:  # an accepted abstention on an answerable question
+            changed = gold["type"] != "unanswered"
+            gold["type"] = "unanswered"  # its expected sources stay, unread by an unanswered score
+            rec |= {
+                "outcome": "changed" if changed else "already",
+                "note": "the golden set expected an answer; the judge accepted the abstention",
+            }
+        else:
+            cited = [{"path": c["path"], "anchor": c["quote"]} for c in result["citations"] if c.get("verified")]
+            resolvable = [
+                e
+                for e, (_, start, _) in zip(cited, expected_ranges({"expected": cited}, files), strict=True)
+                if start is not None
+            ]
+            added = [e for e in resolvable if e not in gold["expected"]]
+            if gold["type"] == "unanswered" and not resolvable:
+                rec |= {
+                    "outcome": "declined",
+                    "note": "the judge accepted an answer to a question the golden set "
+                    "marks unanswered, but no citation of it resolves to lines of the corpus; it stays unanswered",
+                }
+            elif not resolvable:
+                rec |= {
+                    "outcome": "declined",
+                    "note": "the judge accepted the answer, but no citation of it resolves "
+                    "to lines of the corpus, so there is no source to add",
+                }
+            else:
+                if gold["type"] == "unanswered":
+                    gold["type"] = "answered-by-adjudication"
+                    rec["note"] = "the golden set said unanswered; the judge accepted the answer"
+                gold["expected"] += added
+                rec |= {"outcome": "changed" if added else "already", "added": added}
+        records.append(rec)
+    return records
 
 
 # --- the runs ----------------------------------------------------------------------------------------------------
 
 
 def run_questions(sys_: Systems, systems: list[str], questions: list[dict], out: Path, claude: ClaudeRunner) -> list:
-    """Ask every question of every system, judge the mismatches, then score every row against both golden sets."""
+    """Ask every question of every system, judge the mismatches, settle the golden set from every verdict, then
+    score every row against both golden sets."""
+    validate_questions(questions)
     rows = []
     gold = {q["id"]: {"type": q["type"], "expected": list(q["expected"])} for q in questions}
-    with (out / "results.jsonl").open("w") as rf, (out / "adjudication.jsonl").open("w") as af:
+    accepted: dict[str, list[tuple[str, dict, str]]] = {q["id"]: [] for q in questions}
+    with (out / "results.jsonl").open("w") as rf:
         for system in systems:
             for q in questions:
                 try:
                     result = sys_.ask(system, q["question"])
                 except Exception as e:  # one failing system or question must not end the run
                     result = {"error": provider.redact(str(e), sys_.key), "citations": []}
+                    result |= getattr(e, "incurred", {})  # usage billed before the failure
                 exp = expected_ranges(q, sys_.files)
                 row = {"system": system, "label": LABELS.get(system, system), "question": q["id"], "type": q["type"]}
                 row |= result | {"original": score(q, result, exp)}
@@ -456,13 +511,16 @@ def run_questions(sys_: Systems, systems: list[str], questions: list[dict], out:
                         row["judge"] = judge(claude, sys_.claude_dir, sys_.files, q, result)
                     except ClaudeError as e:
                         row["judge"] = {"error": str(e)}
-                    if row["judge"].get("correct") and (change := adjudicate(gold[q["id"]], result)):
-                        record = {"question": q["id"], "system": system, "added": [], **change}
-                        af.write(json.dumps(record | {"reasoning": row["judge"]["reasoning"]}) + "\n")
+                    if row["judge"].get("correct"):
+                        accepted[q["id"]].append((system, result, row["judge"]["reasoning"]))
                 rows.append(row)
                 rf.write(json.dumps(row) + "\n")
+    with (out / "adjudication.jsonl").open("w") as af:
+        for q in questions:
+            af.writelines(json.dumps(r) + "\n" for r in adjudicate(q, gold[q["id"]], accepted[q["id"]], sys_.files))
+    by_id = {q["id"]: q for q in questions}
     for row in rows:  # second scoring of every row, against the adjudicated golden set
-        q = next(q for q in questions if q["id"] == row["question"]) | gold[row["question"]]
+        q = by_id[row["question"]] | gold[row["question"]]
         row["adjudicated"] = score(q, row, expected_ranges(q, sys_.files))
     return rows
 
@@ -509,13 +567,17 @@ def apply_edits(root: Path, files: dict[str, str], edits: list[dict], level: int
         new[e["path"]] = new[e["path"]].replace(e["old"], e["new"], 1)
     target = sum(len(t.encode()) for t in files.values()) * level / 100
     changed = changed_bytes(files, new)
-    facts = [e["new"] for e in edits]
+    protected: dict[str, set[int]] = {}  # 1-based lines of every edited fact and its anchor, which stay as they are
+    for e in edits:
+        for fact in (e["new"], e.get("anchor", "")):
+            if span := citations.locate(new[e["path"]], fact):
+                protected.setdefault(e["path"], set()).update(range(span[0], span[1] + 1))
     for rel in sorted(new):
         lines = new[rel].splitlines(keepends=True)
         for i, line in enumerate(lines):
             if changed >= target:
                 break
-            if line.strip() and not any(f in line for f in facts):  # the edited facts stay as they are
+            if line.strip() and i + 1 not in protected.get(rel, ()):
                 lines[i] = line[:-1] + " (revised)\n" if line.endswith("\n") else line + " (revised)"
                 changed += len(lines[i].encode())
         new[rel] = "".join(lines)
@@ -543,6 +605,10 @@ def run_overlay(
         sys_ = Systems(work, root, include, client, None, key)
         eng = sys_.engine(ANSWER_MODELS[0], extra_toml="[overlay]\nmax_percent = 0\nmax_tokens = 0\n")
         files = apply_edits(root, sys_.files, edits, level)
+        for e in edits:  # every level is scored against its expected fact: it must be in this level's copy
+            anchor = e["anchor"] if level else e["old"]
+            if not citations.locate(files.get(e["path"], ""), anchor):
+                raise SystemExit(f"edit {e['id']}: `{anchor}` is not in {e['path']} at the {level}% level")
         changed = changed_bytes(sys_.files, files)
         total = sum(len(t.encode()) for t in sys_.files.values())
         for e in edits:
@@ -624,12 +690,13 @@ TOKEN_COLUMNS = ("uncached", "cached", "written", "output", "embedding")
 
 
 def summary(rows: list[dict], systems: list[str]) -> list[dict]:
-    """Accuracy over every row (a failed row is wrong); time, tokens and cost over the rows that succeeded."""
+    """Accuracy over every row (a failed row is wrong); time over the rows that succeeded; tokens and cost over the
+    rows that succeeded plus the usage a failed row billed before it failed (the naive baseline's embeddings)."""
     out = []
     for system in systems:
         rs = [r for r in rows if r["system"] == system]
         ok = [r for r in rs if "error" not in r]
-        costs = [r.get("cost_usd") for r in ok]
+        costs = [r.get("cost_usd") for r in ok] + [r["cost_usd"] for r in rs if "error" in r and "cost_usd" in r]
         out.append(
             {
                 "system": LABELS.get(system, system),
@@ -641,7 +708,7 @@ def summary(rows: list[dict], systems: list[str]) -> list[dict]:
                     for m in ("file_hit", "line_overlap")
                 },
                 "median_seconds": statistics.median(r["seconds"] for r in ok) if ok else None,
-                "tokens": {k: sum(r.get("tokens", {}).get(k, 0) for r in ok) for k in TOKEN_COLUMNS},
+                "tokens": {k: sum(r.get("tokens", {}).get(k, 0) for r in rs) for k in TOKEN_COLUMNS},
                 "cost_usd": None if not ok or None in costs else round(sum(costs), 6),
             }
         )
@@ -691,8 +758,10 @@ def write_report(out: Path, corpus: Path, rows: list, overlay: list, systems: li
     )
     text += (
         "## Accuracy and cost\n\nEvery metric twice: against the original golden set and the adjudicated one. "
-        "A failed row counts as wrong; time, tokens and cost cover only the rows that succeeded. The naive "
-        "baseline's cost includes its embeddings (the index is embedded once, within its first question).\n\n"
+        "A failed row counts as wrong; time covers only the rows that succeeded, tokens and cost the rows that "
+        "succeeded plus the embeddings a failed naive-baseline row billed before it failed (`tokens only` when nothing "
+        "succeeded or a price is unknown). The naive baseline's cost includes its embeddings: the index is embedded "
+        "once, within its first question, and counted there even when that question fails.\n\n"
     )
     text += "| system | questions | errors | file hit (orig / adj) | lines overlap (orig / adj) | median s | "
     text += "uncached | cached | written | output | embedding | cost $ |\n"
@@ -709,18 +778,17 @@ def write_report(out: Path, corpus: Path, rows: list, overlay: list, systems: li
             + f" | {cost} |\n"
         )
     text += "\n" + chart(table, out / "accuracy.png") + "\n\n"
-    corrections = load_jsonl(out / "adjudication.jsonl") if (out / "adjudication.jsonl").is_file() else []
+    verdicts = load_jsonl(out / "adjudication.jsonl") if (out / "adjudication.jsonl").is_file() else []
+    outcomes = [v.get("outcome") for v in verdicts]
     judged = [r for r in rows if "judge" in r]
     failed = sum(1 for r in judged if "error" in r["judge"])
     text += (
-        f"## Golden-set corrections\n\n{len(corrections)} corrections, logged with reasoning in adjudication.jsonl. "
-        f"{len(judged)} mismatches went to the judge"
-        + (
-            f"; {failed} got no verdict (the judge failed), so the adjudicated golden set has no correction from them."
-            if failed
-            else "."
-        )
-        + "\n\n"
+        f"## Golden-set corrections\n\n{len(judged)} mismatches went to the judge"
+        + (f"; {failed} got no verdict (the judge failed), so they correct nothing" if failed else "")
+        + f". {len(verdicts)} accepted answers are logged with reasoning in adjudication.jsonl: "
+        f"{outcomes.count('changed')} changed the golden set, {outcomes.count('already')} agreed with it as already "
+        f"corrected, {outcomes.count('declined')} were declined (the judge also accepted the opposite answerability, "
+        "or no citation resolves to lines of the corpus).\n\n"
     )
     if overlay:
         text += (

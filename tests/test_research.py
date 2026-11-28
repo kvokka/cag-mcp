@@ -434,7 +434,7 @@ def test_the_canary_agrees_only_with_a_hit_on_the_whole_long_entry():
     )
     assert any("the canary disagreed" in line for line in lines)
     rows[-1]["usage"] |= {"cached": 54_000, "written": 0}
-    assert pair_line(research.implications("S3", rows), 6).endswith(": agree.")
+    assert pair_line(research.implications("S3", rows), 6).endswith(": agree (both live).")
 
 
 def test_an_incomplete_canary_comparison_is_no_stand_in():
@@ -446,13 +446,17 @@ def test_an_incomplete_canary_comparison_is_no_stand_in():
     ]
     lines = research.implications("S3", canary(1, hit, long_hit) + failed)
     assert pair_line(lines, 1).endswith(
-        "short [read, cached 5,000 of 5,000], long [read, cached 54,000 of 55,000]: agree."
+        "short [read, cached 5,000 of 5,000], long [read, cached 54,000 of 55,000]: agree (both live)."
     )
     assert pair_line(lines, 6) == "A, planned 6 h: no pair (a read failed or did not run)."
     assert any("1 of 4 scheduled pairs are complete and valid" in x and "insufficient data" in x for x in lines)
     assert not any("stand in for" in line for line in lines)
-    complete = [r for t in research.CANARY_TS for r in canary(t, hit, long_hit)]
+    # agreement on both states: live long entries at 1 h and 6 h, both entries gone at 12.5 h and 18 h
+    complete = [
+        r for t in research.CANARY_TS for r in canary(t, *((hit, long_hit) if t < 12 else ({"written": 5_000}, MISS)))
+    ]
     lines = research.implications("S3", complete)
+    assert pair_line(lines, 18).endswith(": agree (both gone).")
     assert any("4 of 4 scheduled pairs" in x and "could stand in for checking a large entry" in x for x in lines)
     # A replayed probe, or one without its original write, keeps its tokens in the report but is not counted.
     for broken, why in (
@@ -460,7 +464,7 @@ def test_an_incomplete_canary_comparison_is_no_stand_in():
         ([r for r in complete if not (r["probe"] == "S3A-18h" and r["action"] == "write")], "no billed original"),
     ):
         lines = research.implications("S3", broken)
-        assert "cached 54,000 of 55,000]: agree (not counted: " in pair_line(lines, 18) and why in pair_line(lines, 18)
+        assert ": agree (both gone) (not counted: " in pair_line(lines, 18) and why in pair_line(lines, 18)
         assert any("3 of 4 scheduled pairs" in x and "insufficient data" in x for x in lines)
         assert not any("stand in for" in line for line in lines)
 
@@ -479,7 +483,7 @@ def test_a_canary_pair_whose_long_read_went_out_hours_later_is_not_counted(tmp_p
     s3 = section((tmp_path / "run" / "REPORT.md").read_text(), "S3")
     line = next(x for x in s3.splitlines() if x.startswith("- A, planned 1 h"))
     assert "(1 h after its write), long read at " in line and "(5 h)" in line
-    assert line.endswith(": agree (not counted: the reads went out 14400 s apart, more than 300 s).")
+    assert line.endswith(": agree (both live) (not counted: the reads went out 14400 s apart, more than 300 s).")
     assert "3 of 4 scheduled pairs are complete and valid" in s3 and "stand in for" not in s3
 
 
@@ -664,21 +668,49 @@ def test_s6_without_cache_activity_reports_no_write():
     assert "nothing was read from or written to the cache" in line and "billed again" not in line
 
 
-def test_s7_claims_a_serialized_cold_start_only_when_every_copy_overlapped():
-    def copies(*spans):
+def test_s7_reports_observed_counts_and_overlap_without_inferring_provider_internals():
+    def copies(written, *spans):
         return [
-            rec("S7", "parallel", 0, written=int(i == 0), cached=int(i > 0), replica=i) | span
+            rec("S7", "parallel", 0, written=int(i in written), cached=0, replica=i) | span
             for i, span in enumerate(spans)
         ]
 
-    raced = copies(*({"sent_ts": START + i, "done_ts": START + 10 + i} for i in range(5)))
-    assert any("serialized the cold start" in x for x in research.implications("S7", raced))
-    late = copies(*({"sent_ts": START + 20 * i, "done_ts": START + 20 * i + 10} for i in range(5)))
-    unrecorded = copies(*({} for _ in range(5)))
-    for rows in (late, unrecorded):
-        lines = research.implications("S7", rows)
-        assert any("did not all overlap in time" in x for x in lines)
-        assert not any("serialized the cold start" in x for x in lines)
+    # five overlapping copies: one billed write, four misses that wrote nothing
+    raced = copies({0}, *({"sent_ts": START + i, "done_ts": START + 10 + i} for i in range(5)))
+    lines = research.implications("S7", raced)
+    assert (
+        "1 of 5 successful parallel cold requests billed a write; 0 read from the cache; 0 of 5 copies failed." in lines
+    )
+    assert any(x.startswith("5 of 5 copies overlapped every other copy") for x in lines)
+    # staggered copies, several billed writes
+    late = copies({0, 1, 2}, *({"sent_ts": START + 20 * i, "done_ts": START + 20 * i + 10} for i in range(5)))
+    lines = research.implications("S7", late)
+    assert lines[0].startswith("3 of 5 successful") and any(x.startswith("0 of 5 copies overlapped") for x in lines)
+    lines = research.implications("S7", copies({0}, *({} for _ in range(5))))
+    assert any("Whether the copies overlapped in time is unknown" in x for x in lines)
+    for rows in (raced, late):
+        text = " ".join(research.implications("S7", rows))
+        assert "serialized" not in text and "lock" not in text
+
+
+def test_s7_records_each_copys_dispatch_time_and_shows_its_span(tmp_path: Path, monkeypatch):
+    run_dir = tmp_path / "run"
+    r, _ = runner(run_dir)
+    clock = r.clock
+    real = research.Runner.call
+
+    def staggered(self, req, estimate):  # every copy takes 2 s of the virtual clock
+        out = real(self, req, estimate)
+        clock.now += 2
+        return out
+
+    monkeypatch.setattr(research.Runner, "call", staggered)
+    assert r.run({"S7"}) == 0
+    copies = [x for x in records(run_dir) if x["action"] == "parallel"]
+    assert all(x["actual_ts"] == x["sent_ts"] and x["actual_utc"] == research._iso(x["sent_ts"]) for x in copies)
+    assert all(x["hours_after_write"] == 0 for x in copies)
+    s7 = section((run_dir / "REPORT.md").read_text(), "S7")
+    assert s7.count("(sent ") == 5 and "returned " in s7
 
 
 def test_s6_without_an_observed_write_makes_no_billing_claim():
@@ -817,22 +849,21 @@ def test_s7_reports_zero_successful_replicas_as_observed():
     assert any("None of the 5 parallel cold requests succeeded" in line for line in lines)
     assert not any("write was billed" in line for line in lines)
     none_written = [rec("S7", "parallel", 0, cached=1, replica=i) for i in range(5)]
-    assert "No successful parallel request billed a write." in research.implications("S7", none_written)
+    assert research.implications("S7", none_written)[0].startswith("0 of 5 successful parallel cold requests billed")
     one_write = [rec("S7", "parallel", 0, written=1, replica=0)] + [
         rec("S7", "parallel", 0, error="timeout", replica=i) for i in range(1, 5)
     ]
     lines = research.implications("S7", one_write)
-    assert "1 of 1 successful parallel cold requests billed a write." in lines
-    assert any("4 of 5 copies failed" in line and "not establish" in line for line in lines)
-    assert not any("serialized the cold start" in line for line in lines)
-    # A retry may have found the entry warm: the count stays, the serialization inference goes.
+    assert (
+        "1 of 1 successful parallel cold requests billed a write; 0 read from the cache; 4 of 5 copies failed." in lines
+    )
+    # A retry may have found the entry warm: the counts stay, marked as such.
     retried = [
         rec("S7", "parallel", 0, written=int(i == 0), cached=int(i > 0), replica=i, retry=True) for i in range(5)
     ]
     lines = research.implications("S7", retried)
-    assert "1 of 5 successful parallel cold requests billed a write." in lines
-    assert any("sent again after an interrupted attempt" in line for line in lines)
-    assert not any("serialized" in line or "not establish" in line for line in lines)
+    assert lines[1].startswith("1 of 5 successful parallel cold requests billed a write; 4 read from the cache")
+    assert lines[0].startswith("The parallel step was sent again after an interrupted attempt")
 
 
 class Failing:
@@ -916,3 +947,57 @@ def test_the_live_client_makes_one_transport_attempt(tmp_path: Path, monkeypatch
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-key")
     assert research.main(["--run-dir", str(tmp_path / "x"), "--scenarios", "S2"]) == 1
     assert seen["retries"] == 0
+
+
+def test_four_valid_double_misses_are_no_canary_stand_in():
+    double_miss = ({"written": 5_000}, MISS)
+    lines = research.implications("S3", [r for t in research.CANARY_TS for r in canary(t, *double_miss)])
+    assert all(pair_line(lines, t).endswith(": agree (both gone).") for t in research.CANARY_TS)
+    assert any("4 of 4 scheduled pairs" in x and "long entry was gone at every pair" in x for x in lines)
+    assert not any("could stand in" in x for x in lines)
+
+
+def test_an_s6_tail_replayed_after_an_interruption_makes_no_billing_claim(tmp_path: Path, monkeypatch):
+    run_dir = tmp_path / "run"
+    r, fake = runner(run_dir)
+    request, call = research.Runner.request, research.Runner.call
+
+    def late_tail(self, run_id, step):  # the first tail goes out 13 h after the write, the entry has expired
+        if step["action"] == "tail" and self.clock() < START + 13 * research.H:
+            r.clock.now = START + 13 * research.H
+        return request(self, run_id, step)
+
+    def crash_after_first_tail(self, req, estimate):  # it writes the prefix again, then its record is lost
+        out = call(self, req, estimate)
+        if len(fake.calls) == 2:
+            raise Crash
+        return out
+
+    monkeypatch.setattr(research.Runner, "request", late_tail)
+    monkeypatch.setattr(research.Runner, "call", crash_after_first_tail)
+    with pytest.raises(Crash):
+        r.run({"S6"})
+    assert fake.calls and fake.calls[-1]  # the lost tail reached the fake
+    monkeypatch.setattr(research.Runner, "call", call)
+    resumed = research.Runner(run_dir, fake, "gpt-6-luna", 10.0, r.clock, r.clock.sleep, dry_run=True)
+    assert resumed.run({"S6"}) == 0
+    tails = [x for x in records(run_dir) if x["action"] == "tail"]
+    assert [bool(x.get("retry")) for x in tails] == [True, False] and all(x["usage"]["cached"] for x in tails)
+    text = section((run_dir / "REPORT.md").read_text(), "S6")
+    lines = [x for x in text.splitlines() if x.startswith("- tail at")]
+    assert len(lines) == 2 and all("may come from a lost write" in x and "cost $" in x for x in lines)
+    assert "not billed again" not in text and "(replayed after an interrupted attempt)" in text
+    assert "(estimate: billing unknown)" not in text  # every saved record has its usage; the lost one is in the spend
+    lost = [e for e in research.load_journal(run_dir) if e.get("pending") and e["step"] == tails[0]["step"]]
+    assert len(lost) == 2 and resumed.spent == pytest.approx(
+        sum(x["cost_usd"] for x in records(run_dir)) + lost[0]["estimate_usd"]
+    )
+
+
+def test_an_s6_tail_that_rewrote_an_expired_prefix_is_not_billed_to_the_tail():
+    s6 = [rec("S6", "write", 0, written=55_000), rec("S6", "tail", 13, written=55_000, uncached=0)]
+    line = next(x for x in research.implications("S6", s6) if x.startswith("tail"))
+    assert "past the documented 12h minimum: it may simply have expired" in line
+    within = [s6[0], rec("S6", "tail", 0.5, written=55_000, uncached=0)]
+    line = next(x for x in research.implications("S6", within) if x.startswith("tail"))
+    assert "billed again as a write within the documented minimum" in line

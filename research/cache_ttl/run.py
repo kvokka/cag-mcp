@@ -449,7 +449,7 @@ class Runner:
                 results: list[dict[str, Any]] = [{}] * step["n"]
 
                 def one(i: int, results: list = results, req: dict = req, each: float = estimate / step["n"]) -> None:
-                    sent = self.clock()  # each copy's own span: S7 claims a race only when all spans overlap
+                    sent = self.clock()  # each copy's own span: the report shows whether the copies overlapped
                     results[i] = {"sent_ts": sent} | self.call(req, each) | {"done_ts": self.clock()}
 
                 threads = [threading.Thread(target=one, args=(i,)) for i in range(step["n"])]
@@ -459,33 +459,35 @@ class Runner:
                     t.join()
             else:
                 results = [self.call(req, estimate)]
-            write_ts = _write_time(records, step, actual)
-            new = [
-                {
-                    "step": step["id"],
-                    "scenario": step["scenario"],
-                    "probe": step["probe"],
-                    "prefix_key": prefix_key(step),
-                    "action": step["action"],
-                    "ttl": step["ttl"],
-                    "prefix_tokens": sum(tok for _, tok in step["prefix"]),
-                    "breakpoints": step.get("breaks") or [len(step["prefix"])],
-                    "planned_utc": _iso(planned),
-                    "actual_utc": _iso(actual),
-                    "actual_ts": actual,
-                    "hours_after_start": round((actual - state["start"]) / H, 4),
-                    # rounded for display only: the report compares ages from write_ts and actual_ts
-                    "hours_after_write": None if write_ts is None else round((actual - write_ts) / H, 4),
-                    "write_ts": write_ts,
-                    "attempt": attempt,
-                    "replica": i,
-                    "replicas": step["n"],
-                    # an interrupted earlier attempt may have written this entry already: not a cold start
-                    "retry": step["id"] in sent_before,
-                }
-                | result
-                for i, result in enumerate(results)
-            ]
+            new = []
+            for i, result in enumerate(results):
+                ts = result.get("sent_ts", actual)  # a parallel copy's own dispatch time
+                write_ts = _write_time(records, step, ts)
+                new.append(
+                    {
+                        "step": step["id"],
+                        "scenario": step["scenario"],
+                        "probe": step["probe"],
+                        "prefix_key": prefix_key(step),
+                        "action": step["action"],
+                        "ttl": step["ttl"],
+                        "prefix_tokens": sum(tok for _, tok in step["prefix"]),
+                        "breakpoints": step.get("breaks") or [len(step["prefix"])],
+                        "planned_utc": _iso(planned),
+                        "actual_utc": _iso(ts),
+                        "actual_ts": ts,
+                        "hours_after_start": round((ts - state["start"]) / H, 4),
+                        # rounded for display only: the report compares ages from write_ts and actual_ts
+                        "hours_after_write": None if write_ts is None else round((ts - write_ts) / H, 4),
+                        "write_ts": write_ts,
+                        "attempt": attempt,
+                        "replica": i,
+                        "replicas": step["n"],
+                        # an interrupted earlier attempt may have written this entry already: not a cold start
+                        "retry": step["id"] in sent_before,
+                    }
+                    | result
+                )
             with journal.open("a") as f:
                 f.write("".join(json.dumps(r) + "\n" for r in new))
             records += new
@@ -508,6 +510,10 @@ def _write_time(records: list[dict[str, Any]], step: dict[str, Any], now: float)
 
 def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _iso_ms(ts: float) -> str:
+    return datetime.fromtimestamp(ts, UTC).strftime("%H:%M:%S.%f")[:-3]
 
 
 # --- the report --------------------------------------------------------------------------------------------------
@@ -690,7 +696,8 @@ def _trial_reads(records: list[dict[str, Any]], trial: str, control: str) -> dic
 
 def _arms(records: list[dict[str, Any]], sid: str) -> list[str]:
     out = []
-    agree = []
+    agree: list[bool] = []
+    states: set[bool] = set()  # whether the long entry lived, at each counted pair
     for t in CANARY_TS:
         probe = f"{sid}A-{t:g}h"
         rows = [r for r in records if r["probe"] == probe]
@@ -714,11 +721,13 @@ def _arms(records: list[dict[str, Any]], sid: str) -> list[str]:
         )
         if why is None:
             agree.append(same)
+            states.add(_full_hit(lg))
         out.append(
             f"A, planned {t:g} h, short read at {s['actual_utc']} ({_h(s)} after its write), long read at "
             f"{lg['actual_utc']} ({_h(lg)}): short [{_hit(s)}, cached {s['usage']['cached']:,} of "
             f"{s['usage']['input']:,}], long [{_hit(lg)}, cached {lg['usage']['cached']:,} of "
-            f"{lg['usage']['input']:,}]: {'agree' if same else 'disagree'}"
+            f"{lg['usage']['input']:,}]: "
+            + (f"agree (both {'live' if _full_hit(lg) else 'gone'})" if same else "disagree")
             + (f" (not counted: {why})." if why else ".")
         )
     counted = f"{len(agree)} of {len(CANARY_TS)} scheduled pairs are complete and valid"
@@ -729,10 +738,16 @@ def _arms(records: list[dict[str, Any]], sid: str) -> list[str]:
             f"A: {counted}; the canary disagreed at least once, so a short request cannot tell whether the "
             "long entry lives."
         )
-    elif len(agree) == len(CANARY_TS):
+    elif len(agree) == len(CANARY_TS) and states == {True, False}:
         out.append(
-            f"A: {counted}; the short canary agreed with the long prefix at every T, so a small request could "
-            "stand in for checking a large entry."
+            f"A: {counted}; the short canary agreed with the long prefix at every T, with the long entry live at "
+            "some and gone at others, so a small request could stand in for checking a large entry."
+        )
+    elif len(agree) == len(CANARY_TS):
+        state = "live" if True in states else "gone"
+        out.append(
+            f"A: {counted}; the canary agreed at each of them, but the long entry was {state} at every pair: "
+            f"agreement on one state does not show that a short request detects the other, so it is no stand-in."
         )
     else:
         out.append(
@@ -827,36 +842,42 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
                 out.append(f"{r['probe']} read at {_h(r)} after the prewarm or write: {_hit(r)}.")
         out += _prewarm(records)
     elif scenario == "S6":
+        # From a replayed request, or one that failed after it may have reached the provider, on, the entry a tail
+        # reads may come from a lost write: its age, and so what its usage says about the tail, is unknown.
+        lost = [r["actual_ts"] for r in rows if r.get("retry") or r.get("cost_estimated")]
         for r in ok:
-            if r["action"] == "tail":
-                u = r["usage"]
-                out.append(
-                    f"tail at {_h(r)}: cached {u['cached']:,}, written {u['written']:,}, "
-                    f"uncached {r['uncached']:,}: "
-                    + (
-                        "no earlier write of the prefix was observed, so this cannot show whether a tail bills the "
-                        "prefix again."
-                        if _age(r) is None
-                        else "the prefix was not billed again as a write and the tail was billed as ordinary input."
-                        if u["cached"] and not u["written"]
-                        else "nothing was read from or written to the cache."
-                        if not u["cached"] and not u["written"]
-                        else "the prefix was billed again as a write."
-                        if not u["cached"]
-                        else "the prefix was read and something after it was written."
-                    )
+            if r["action"] != "tail":
+                continue
+            u, age = r["usage"], _age(r)
+            out.append(
+                f"tail at {_h(r)}: cached {u['cached']:,}, written {u['written']:,}, uncached {r['uncached']:,}, "
+                f"cost ${r['cost_usd']:.6f}: "
+                + (
+                    "a request of the probe was replayed after an interrupted attempt, or failed after it may have "
+                    "reached the provider, at or before this one, so the entry it read may come from a lost write: "
+                    "this cannot show whether a tail bills the prefix again."
+                    if any(ts <= r["actual_ts"] for ts in lost)
+                    else "no earlier write of the prefix was observed, so this cannot show whether a tail bills the "
+                    "prefix again."
+                    if age is None
+                    else "the prefix was not billed again as a write and the tail was billed as ordinary input."
+                    if u["cached"] and not u["written"]
+                    else "nothing was read from or written to the cache."
+                    if not u["cached"] and not u["written"]
+                    else f"the prefix was written again {_h(r)} after its observed write, past the documented 12h "
+                    "minimum: it may simply have expired, so this does not show that appending a tail bills it again."
+                    if not u["cached"] and age >= _ttl_hours("12h")
+                    else "the prefix was billed again as a write within the documented minimum."
+                    if not u["cached"]
+                    else "the prefix was read and something after it was written."
                 )
+            )
     elif scenario == "S7":
         parallel = [r for r in ok if r["action"] == "parallel"]
         sent = [r for r in rows if r["action"] == "parallel"]
         writes = sum(1 for r in parallel if r["usage"]["written"])
-        # every copy went out before any came back; records without the spans prove no race
-        together = (
-            bool(sent)
-            and all("sent_ts" in r for r in sent)
-            and max(r["sent_ts"] for r in sent) <= min(r["done_ts"] for r in sent)
-        )
-        if retried := any(r.get("retry") for r in sent):
+        reads = sum(1 for r in parallel if r["usage"]["cached"])
+        if any(r.get("retry") for r in sent):
             out.append(
                 "The parallel step was sent again after an interrupted attempt that may have written the entry: "
                 "the counts below need not describe a cold start."
@@ -864,21 +885,28 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
         if not parallel:
             out.append(f"None of the {len(sent)} parallel cold requests succeeded: nothing was measured.")
         else:
-            out.append(f"{writes} of {len(parallel)} successful parallel cold requests billed a write.")
-        if parallel and not retried:  # a retry may have found the entry warm: the count supports no inference
             out.append(
-                "More than one write was billed: the server's cold-write lock is what prevents that cost."
-                if writes > 1
-                else "One write was billed: the provider itself serialized the cold start."
-                if writes == 1 and len(parallel) == len(sent) and together
-                else "One write was billed, but the copies did not all overlap in time (or their send and return "
-                "times were not recorded): this does not establish that the provider serializes a cold start."
-                if writes == 1 and len(parallel) == len(sent)
-                else f"One write was billed, but {len(sent) - len(parallel)} of {len(sent)} copies failed: this does "
-                "not establish that the provider serializes a cold start."
-                if writes == 1
-                else "No successful parallel request billed a write."
+                f"{writes} of {len(parallel)} successful parallel cold requests billed a write; {reads} read from the "
+                f"cache; {len(sent) - len(parallel)} of {len(sent)} copies failed."
             )
+        if sent and all("sent_ts" in r and "done_ts" in r for r in sent):
+            # a copy overlapped the others when it went out before every other came back and came back after
+            # every other went out
+            overlapped = sum(
+                all(r["sent_ts"] <= o["done_ts"] and o["sent_ts"] <= r["done_ts"] for o in sent) for r in sent
+            )
+            out.append(
+                f"{overlapped} of {len(sent)} copies overlapped every other copy in time (send and return "
+                "times in the table)."
+            )
+        elif sent:
+            out.append(
+                "Whether the copies overlapped in time is unknown: their send and return times were not recorded."
+            )
+        out.append(
+            "The usage reports billed writes and reads only; it does not show how the provider handled the "
+            "concurrent requests."
+        )
     elif scenario == "S8":
         reads = [r for r in ok if r["action"] == "read" and r["ttl"] == "30m"]
         if reads:
@@ -933,9 +961,13 @@ def write_report(run_dir: Path, state: dict[str, Any]) -> Path:
             cost += " (long tier)" if r.get("tier") == "long" else ""
             cost += " (estimate: billing unknown)" if r.get("cost_estimated") else ""
             age = "n/a" if r["hours_after_write"] is None else f"{r['hours_after_write']:g}"
+            actual = r["actual_utc"]
+            if "sent_ts" in r and "done_ts" in r:  # a parallel copy: its own span, to the millisecond
+                actual += f" (sent {_iso_ms(r['sent_ts'])}, returned {_iso_ms(r['done_ts'])})"
+            result = _hit(r) + (" (replayed after an interrupted attempt)" if r.get("retry") else "")
             text += (
                 f"| {r['probe']} | {r['action']} | {r['ttl']} | {r.get('breakpoints', '')} | {r['planned_utc']} | "
-                f"{r['actual_utc']} | {age} | {_hit(r)} | {u.get('input', '')} | "
+                f"{actual} | {age} | {result} | {u.get('input', '')} | "
                 f"{u.get('cached', '')} | {u.get('written', '')} | {u.get('output', '')} | {cost} |\n"
             )
         text += (

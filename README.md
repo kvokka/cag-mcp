@@ -226,8 +226,10 @@ byte), `manifest.json` (paths, content hashes and byte ranges in the prefix, the
   again.
 - The base branch moving does not rebuild anything by itself; several snapshots may coexist for branches on
   different bases; a snapshot is never replaced, its provider cache simply expires. Snapshot directories unused for
-  7 days are removed. Publishing a snapshot, marking the chosen one as used and cleanup share a lock per corpus
-  directory, so cleanup never removes a snapshot a question has just chosen.
+  7 days are removed; every `ask` and `rebuild` runs this cleanup first. Publishing a snapshot, cleanup, and each
+  question's whole choice (listing the snapshots, reading their prefixes for the overlay, marking the chosen one as
+  used) share a lock per corpus directory, so cleanup never removes a candidate while it is read or a snapshot a
+  question has chosen. `status` lists and chooses under the same lock.
 - A snapshot built from a checkout with unfinished edits becomes a base that other checkouts diff against. That
   stays correct, at the price of a slightly larger overlay.
 - **Token counts** have no tokenizer dependency: bytes divided by 4, replaced by the measured ratio (bytes sent /
@@ -236,8 +238,11 @@ byte), `manifest.json` (paths, content hashes and byte ranges in the prefix, the
 ## The cache ledger
 
 Per snapshot: creation time, last cache write, last cache read, TTL, prefix size, cumulative tokens by kind
-(uncached, cached read, cache write, output) and the last request's tokens, updated from `usage` after every
-request.
+(uncached, cached read, cache write by TTL, output; the part above 272,000 input tokens kept apart for its price
+tier) and the last request's tokens and time, updated from `usage` after every request. When `usage` gives cache
+writes without the per-TTL split (`cache_write_tokens_details` is optional in the SDK), they are counted at that
+request's TTL before they are summed, so later requests at another TTL do not reprice them. `status` shows the last
+completed request across the corpus's snapshots, also right after `rebuild` made a new, unused one.
 
 - Predicted alive: `now < last_write + ttl`, or from the later of the last write and the last read when
   `cache_read_extends_ttl` is true. A snapshot never written is predicted cold.
@@ -270,7 +275,8 @@ really behaves, which the research harness measures.
 
 ## Provider facts: what is confirmed and what is not
 
-All OpenAI specifics are in [`src/cag_mcp/provider.py`](src/cag_mcp/provider.py). Checked against the installed
+All OpenAI specifics are in [`src/cag_mcp/provider.py`](src/cag_mcp/provider.py), including the embeddings call,
+its usage and its price that the benchmark's naive baseline uses. Checked against the installed
 `openai` SDK (3.60.0) types and the OpenAI documentation on 2026-11-28:
 
 - Confirmed in the SDK types: `prompt_cache_options.ttl` accepts `"30m"` and `"12h"`; `prompt_cache_options.prewarm`

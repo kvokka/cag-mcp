@@ -13,7 +13,8 @@ crash is moved to records.torn before anything is appended. Each record carries 
 and the hours since the actual write of the entry it reads. REPORT.md is regenerated from the records.
 `--max-usd` stops before the worst-case estimate of the next request (input, tail, output cap, parallel copies,
 price tier) would exceed it, in --smoke too; a model without known prices is refused. Each request is one transport
-attempt (no SDK retries); a failure that may have reached the provider, such as a timeout, is charged at its estimate.
+attempt (no SDK retries); a failure that may have reached the provider, such as a timeout, and a response without
+usage are charged at their estimate.
 """
 
 from __future__ import annotations
@@ -43,14 +44,20 @@ OVERLAY = "Overlay: one more paragraph that follows the cached prefix.\n" * 20
 MAX_OUTPUT_TOKENS = 16  # every research request is capped here; the --max-usd estimate counts all of it
 # The guard estimates tokens from bytes with fewer bytes per token than English prose has, to stay on the safe side.
 GUARD_BYTES_PER_TOKEN = 3.0
+EARLY_READ_H, EXTENSION_ENDS = 11, (13, 23)  # the extension trials: a read at 11 h, then one terminal read
+# A trial and its control are compared only when their terminal reads ran at actual ages this close.
+COMPARABLE_H = 0.25
 SCENARIOS = {
     "S1": "Lifetime without reads: write, one read after a delay; prefix sizes 5k, 55k and 220k tokens",
-    "S2": "Does a read extend a 12h entry: write, read at 11 h, then at 13 h and 23 h",
+    "S2": "Does a read extend a 12h entry: write, read at 11 h, then at 13 h and 23 h (one trial per end point, each "
+    "with a control that skips the 11 h read)",
     "S3": "Canary: a 5k prefix and the same 5k plus 50k, written separately (the long write carries breakpoints at "
     "5k and 55k). A: at T ask the short prefix, then at once the long one, each with one breakpoint at its own end; "
-    "do they agree? B: does a short read at 11 h extend the long entry (long reads at 13 h and 23 h)?",
+    "do they agree? B: does a short read at 11 h extend the long entry (a long read at 13 h or 23 h, one trial per end "
+    "point, each with a control that skips the short read)?",
     "S4": "As S3, but the long prefix is written in one piece (one breakpoint at 55k) and the short one is never "
-    "written on its own. A: short and long reads at T; B: a short read at 11 h, long reads at 13 h and 23 h",
+    "written on its own. A: short and long reads at T; B: a short read at 11 h, then a long read at 13 h or 23 h, "
+    "with controls as in S3",
     "S5": "prewarm: does it live as long as a normal write; what it costs and does on a live entry",
     "S6": "Tail: prefix plus overlay - is the prefix billed again as a write; is the tail cached",
     "S7": "Parallel cold start: 5 requests at once - how many writes are billed",
@@ -100,9 +107,14 @@ def plan() -> list[dict[str, Any]]:
             add("S1", p, 0, "write", [[p, size]])
             add("S1", p, delay, "read", [[p, size]])
 
-    add("S2", "S2", 0, "write", [["S2", 55_000]])
-    for at in (11, 13, 23):
-        add("S2", "S2", at, "read", [["S2", 55_000]])
+    # Extension (S2, and the B arms of S3 and S4): per end point a trial (write, the early read at 11 h, one terminal
+    # read) and a control (the same writes, the terminal read alone), each on its own salted prefix.
+    for end in EXTENSION_ENDS:
+        for p, early in ((f"S2-{end}h", True), (f"S2-ctl-{end}h", False)):
+            add("S2", p, 0, "write", [[p, 55_000]])
+            if early:
+                add("S2", p, EARLY_READ_H, "read", [[p, 55_000]])
+            add("S2", p, end, "read", [[p, 55_000]])
 
     for sid, separate in (("S3", True), ("S4", False)):
 
@@ -120,10 +132,12 @@ def plan() -> list[dict[str, Any]]:
             short, long = write_pair(p)
             add(sid, p, t, "read", short)
             add(sid, p, t, "read", long)
-        short, long = write_pair(f"{sid}B")
-        add(sid, f"{sid}B", 11, "read", short)
-        for at in (13, 23):
-            add(sid, f"{sid}B", at, "read", long)
+        for end in EXTENSION_ENDS:
+            for p, early in ((f"{sid}B-{end}h", True), (f"{sid}B-ctl-{end}h", False)):
+                short, long = write_pair(p)
+                if early:
+                    add(sid, p, EARLY_READ_H, "read", short)
+                add(sid, p, end, "read", long)
 
     for delay in (1, 11, 12.5, 14):
         p = f"S5-prewarm-{delay:g}h"
@@ -343,18 +357,24 @@ class Runner:
 
     def call(self, req: dict[str, Any], estimate: float) -> dict[str, Any]:
         """One request (one transport attempt: the live client has no automatic retries). A failure that may have
-        reached the provider, such as a timeout, is charged at `estimate`, the guard's worst case for this copy;
-        only a refusal with a 4xx status is taken as unbilled."""
+        reached the provider, such as a timeout, and a response without usage are charged at `estimate`, the guard's
+        worst case for this copy, and recorded as errors (no cache observation); only a 4xx refusal is unbilled."""
         started = time.monotonic()
-        try:
-            response = provider.create(self.client, req, self.api_key)
-        except provider.ProviderError as e:
-            out: dict[str, Any] = {"error": str(e), "seconds": round(time.monotonic() - started, 3)}
-            if not e.unbilled:
+
+        def unknown(error: str, billed: bool = True) -> dict[str, Any]:
+            out: dict[str, Any] = {"error": error, "seconds": round(time.monotonic() - started, 3)}
+            if billed:
                 with self._lock:
                     self.spent += estimate
                 out |= {"cost_usd": estimate, "cost_estimated": True}
             return out
+
+        try:
+            response = provider.create(self.client, req, self.api_key)
+        except provider.ProviderError as e:
+            return unknown(str(e), not e.unbilled)
+        if getattr(response, "usage", None) is None:  # no billing data: neither its cost nor its cache effect is known
+            return unknown("the response carries no usage: its cost and cache effect are unknown")
         u = provider.usage_of(response)
         cost = provider.cost_usd(u, self.prices, req["prompt_cache_options"].get("ttl", "30m"))
         with self._lock:
@@ -506,66 +526,86 @@ def _planned_h(r: dict[str, Any]) -> float:
     return float(r["step"].split("@", 1)[1].split("h:", 1)[0])
 
 
-def _of_original_write(reads: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The reads (in journal order) that observe the entry's original write: up to and including the first read that
-    billed a write, since every later read sees that rewrite instead."""
-    out = []
-    for r in reads:
-        out.append(r)
-        if r["usage"]["written"]:
-            break
-    return out
+def _full_hit(r: dict[str, Any]) -> bool:
+    """The read took most of its input from the cache: its whole prefix, not only the part before an earlier
+    breakpoint (an S3 long read can hit just its 5k start while the long entry is gone)."""
+    return r["usage"]["cached"] * 2 > r["usage"]["input"]
 
 
-def _extension(what: str, reads: list[dict[str, Any]], earlier: list[dict], controls: list[dict]) -> str | None:
-    """Whether the earlier read (planned at 11 h) kept an entry alive past the minimum TTL.
+def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tuple[str, str]:
+    """One end point of an extension trial: (`extends`, `same`, `gone` or `unknown`, what was observed).
 
-    `reads` are the later reads of the entry, `controls` the no-read reads of entries of the same size and breakpoint
-    topology. Extension is stated only for a late hit at age A with a control that missed at an age between the
-    minimum TTL and A, and no control that hit at A or later: an entry that simply lives longer than the minimum
-    would give the late hit too.
+    `trial` holds the reads of the probe with the early read, `control` those of the probe without it; both have the
+    same writes on their own salt, so nothing but the early read happens to either entry before its terminal read.
     """
     ttl = _ttl_hours("12h")
-    if not any(r["hours_after_write"] >= ttl for r in reads):
-        return None
-    if not any(r["usage"]["cached"] for r in earlier):
-        return (
-            f"The earlier {what} did not hit (or did not run): this run cannot tell whether a read extends the entry."
-        )
-    late = [r for r in _of_original_write(reads) if r["hours_after_write"] >= ttl]
-    hits = [r for r in late if r["usage"]["cached"]]
-    if late and not hits:
-        return f"The {what} did not keep the entry past the minimum TTL: keep `cache_read_extends_ttl = false`."
-    control_hits = [c for c in controls if c["usage"]["cached"]]
-    control_misses = [c for c in controls if not c["usage"]["cached"]]
-    seen = (
-        f"late reads of the original write hit at {_hours(hits)}; controls without a read in between hit at "
-        f"{_hours(control_hits)} and missed at {_hours(control_misses)}"
-    )
-    supported = [
-        h
-        for h in hits
-        if any(ttl <= c["hours_after_write"] <= h["hours_after_write"] for c in control_misses)
-        and not any(c["hours_after_write"] >= h["hours_after_write"] for c in control_hits)
-    ]
-    if supported:
-        return (
-            f"After the {what} the entry hit at {_hours(supported)}, later than a control without a read in between "
-            f"that had already missed ({seen}): a read extends the entry, so `cache_read_extends_ttl = true` "
-            "predicts it and regular questions keep the cache alive without warm-up."
-        )
-    if hits and all(any(c["hours_after_write"] >= h["hours_after_write"] for c in control_hits) for h in hits):
-        return (
-            f"A control without a read in between lived as long ({seen}): this does not show that the {what} "
-            "extended the entry."
-        )
-    return (
-        f"Extension is inconclusive (insufficient data): {seen}. No control missed between the minimum TTL and the "
-        "age of a late hit, so a longer natural lifetime explains the hits as well."
-    )
+    early = [r for r in trial if _planned_h(r) == EARLY_READ_H]
+    term = [r for r in trial if _planned_h(r) == end]
+    ctl = [r for r in control if _planned_h(r) == end]
+    at = f"end point {end:g} h"
+    if not early or not early[0]["usage"]["cached"]:
+        return "unknown", f"{at}: the {what} did not hit (or failed): cannot tell."
+    e = early[0]
+    if not term:
+        return "unknown", f"{at}: the terminal read failed or did not run."
+    t = term[0]
+    if e["usage"]["written"] and e["prefix_key"] == t["prefix_key"]:
+        return "unknown", f"{at}: the {what} wrote the entry again; the terminal read does not see the original write."
+    seen = f"after the {what} [{_hit(e)}] the terminal read at {t['hours_after_write']:g} h was [{_hit(t)}]"
+    if t["hours_after_write"] < ttl:
+        return "unknown", f"{at}: {seen}, within the minimum TTL."
+    if not _full_hit(t):
+        if t["hours_after_write"] - e["hours_after_write"] < ttl:
+            return "gone", f"{at}: {seen}: the entry was gone less than the minimum TTL after the read."
+        return "unknown", f"{at}: {seen}, a full minimum TTL after the read: consistent with and without extension."
+    if not ctl:
+        return "unknown", f"{at}: {seen}; its control read failed or did not run."
+    c = ctl[0]
+    seen += f"; the control without the {what} was [{_hit(c)}] at {c['hours_after_write']:g} h"
+    if abs(c["hours_after_write"] - t["hours_after_write"]) > COMPARABLE_H:
+        return "unknown", f"{at}: {seen}: more than {COMPARABLE_H:g} h apart, not comparable."
+    if _full_hit(c):
+        return "same", f"{at}: {seen}: the control lived as long."
+    return "extends", f"{at}: {seen}: only the entry that was read lived."
 
 
-def _arms(records: list[dict[str, Any]], sid: str, all_records: list[dict[str, Any]]) -> list[str]:
+def _extension(what: str, trials: dict[int, tuple[list[dict], list[dict]]]) -> list[str]:
+    """Whether the early read (planned at 11 h) kept an entry alive past the minimum TTL, from independent trials.
+
+    Extension is stated only when, at some end point, the trial's terminal read hit its whole prefix past the minimum
+    TTL while its control, read at a comparable actual age, did not, and no end point contradicts it: an entry that
+    simply lives longer than the minimum would make the control hit too.
+    """
+    verdicts = [_verdict(what, end, *trials[end]) for end in EXTENSION_ENDS]
+    kinds = {k for k, _ in verdicts}
+    if "extends" in kinds and not kinds & {"same", "gone"}:
+        summary = (
+            f"A read extends the entry: after the {what} it outlived a control of the same writes at a comparable age, "
+            "so `cache_read_extends_ttl = true` predicts it and regular questions keep the cache alive without warm-up."
+        )
+    elif "gone" in kinds and "extends" not in kinds:
+        summary = f"The {what} did not keep the entry past the minimum TTL: keep `cache_read_extends_ttl = false`."
+    elif "same" in kinds and "extends" not in kinds:
+        summary = f"A control without the {what} lived as long: this does not show that a read extends the entry."
+    else:
+        summary = (
+            "Extension is inconclusive (insufficient data): no end point compares a trial whose terminal read hit "
+            "past the minimum TTL with a control that missed at a comparable age, or the end points disagree."
+        )
+    return [line for _, line in verdicts] + [summary]
+
+
+def _trial_reads(records: list[dict[str, Any]], trial: str, control: str) -> dict[int, tuple[list, list]]:
+    return {
+        end: (
+            _rows(records, probe=f"{trial}-{end}h", action="read"),
+            _rows(records, probe=f"{control}-{end}h", action="read"),
+        )
+        for end in EXTENSION_ENDS
+    }
+
+
+def _arms(records: list[dict[str, Any]], sid: str) -> list[str]:
     out = []
     agree = []
     probes = {r["probe"]: r["hours_after_write"] for r in records if r["probe"].startswith(f"{sid}A-")}
@@ -587,22 +627,13 @@ def _arms(records: list[dict[str, Any]], sid: str, all_records: list[dict[str, A
             if all(agree)
             else "A: the canary disagreed at least once, so a short request cannot tell whether the long entry lives."
         )
-    reads = _rows(records, probe=f"{sid}B", action="read")
-    short = [r for r in reads if "+" not in r["prefix_key"]]
-    long = [r for r in reads if "+" in r["prefix_key"]]
-    if short:
-        out.append(f"B: short read at {short[0]['hours_after_write']:g} h after the write: {_hit(short[0])}.")
-    for r in long:
-        out.append(f"B: long read at {r['hours_after_write']:g} h: {_hit(r)}.")
-    # Controls of the same breakpoint topology: the A arm's long reads, never read before.
-    controls = [
-        r
-        for r in _rows(all_records, scenario=sid, action="read")
-        if r["probe"].startswith(f"{sid}A-") and "+" in r["prefix_key"] and r["hours_after_write"] >= _ttl_hours("12h")
-    ]
-    earlier = [r for r in short if _planned_h(r) == 11]
-    if line := _extension("short read at 11 h", long, earlier, controls):
-        out.append("B: " + line)
+    for end in EXTENSION_ENDS:
+        for probe in (f"{sid}B-{end}h", f"{sid}B-ctl-{end}h"):
+            for r in _rows(records, probe=probe, action="read"):
+                kind = "long" if "+" in r["prefix_key"] else "short"
+                out.append(f"B: {kind} read at {r['hours_after_write']:g} h after the write ({probe}): {_hit(r)}.")
+    trials = _trial_reads(records, f"{sid}B", f"{sid}B-ctl")
+    out += ["B: " + line for line in _extension("short read at 11 h", trials)]
     return out
 
 
@@ -619,21 +650,14 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
             reads = [r for r in ok if r["prefix_tokens"] == size and r["action"] == "read"]
             out += _lifetime(reads, "12h", f"~{size:,} tokens")
     elif scenario == "S2":
-        reads = [r for r in ok if r["action"] == "read"]
-        out += [f"read at {r['hours_after_write']:g} h after the write: {_hit(r)}." for r in reads]
-        earlier = [r for r in reads if _planned_h(r) == 11]
-        later = [r for r in reads if _planned_h(r) > 11]
-        tokens = reads[0]["prefix_tokens"] if reads else 55_000
-        # Controls: S1 reads of the same size past the minimum TTL, the first read of their entry.
-        controls = [
-            r
-            for r in _rows(records, scenario="S1", action="read", prefix_tokens=tokens)
-            if r["hours_after_write"] >= _ttl_hours("12h")
+        out += [
+            f"read at {r['hours_after_write']:g} h after the write ({r['probe']}): {_hit(r)}."
+            for r in ok
+            if r["action"] == "read"
         ]
-        if line := _extension("read at 11 h", later, earlier, controls):
-            out.append(line)
+        out += _extension("read at 11 h", _trial_reads(rows, "S2", "S2-ctl"))
     elif scenario in ("S3", "S4"):
-        out += _arms(rows, scenario, records)
+        out += _arms(rows, scenario)
     elif scenario == "S5":
         for r in ok:
             if r["action"] == "prewarm":
@@ -688,7 +712,7 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
         parallel = [r for r in ok if r["action"] == "parallel"]
         sent = [r for r in rows if r["action"] == "parallel"]
         writes = sum(1 for r in parallel if r["usage"]["written"])
-        if any(r.get("retry") for r in sent):
+        if retried := any(r.get("retry") for r in sent):
             out.append(
                 "The parallel step was sent again after an interrupted attempt that may have written the entry: "
                 "the counts below need not describe a cold start."
@@ -697,6 +721,7 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
             out.append(f"None of the {len(sent)} parallel cold requests succeeded: nothing was measured.")
         else:
             out.append(f"{writes} of {len(parallel)} successful parallel cold requests billed a write.")
+        if parallel and not retried:  # a retry may have found the entry warm: the count supports no inference
             out.append(
                 "More than one write was billed: the server's cold-write lock is what prevents that cost."
                 if writes > 1
@@ -759,7 +784,7 @@ def write_report(run_dir: Path, state: dict[str, Any]) -> Path:
             u = r.get("usage", {})
             cost = f"{r['cost_usd']:.6f}" if r.get("cost_usd") is not None else "n/a"
             cost += " (long tier)" if r.get("tier") == "long" else ""
-            cost += " (estimate: failed, may be billed)" if r.get("cost_estimated") else ""
+            cost += " (estimate: billing unknown)" if r.get("cost_estimated") else ""
             text += (
                 f"| {r['probe']} | {r['action']} | {r['ttl']} | {r.get('breakpoints', '')} | {r['planned_utc']} | "
                 f"{r['actual_utc']} | {r['hours_after_write']:g} | {_hit(r)} | {u.get('input', '')} | "

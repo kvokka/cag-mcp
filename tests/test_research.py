@@ -8,6 +8,7 @@ from pathlib import Path
 import httpx2 as httpx
 import openai
 import pytest
+from openai.types.responses import Response
 
 from cag_mcp import provider
 from cag_mcp.fake import FakeClient
@@ -163,11 +164,19 @@ def test_s3_and_s4_put_the_cache_boundaries_where_each_arm_needs_them(tmp_path: 
     steps = [s for s in research.plan() if s["scenario"] in ("S3", "S4")]
     s4_writes = [s for s in steps if s["scenario"] == "S4" and s["action"] == "write"]
     assert s4_writes and all(len(s["prefix"]) == 2 and s["breaks"] == [2] for s in s4_writes)  # one piece
-    assert {s["probe"] for s in s4_writes} == {"S4A-1h", "S4A-6h", "S4A-12.5h", "S4A-18h", "S4B"}
+    trials = {f"S4B{c}-{end}h" for c in ("", "-ctl") for end in (13, 23)}
+    assert {s["probe"] for s in s4_writes} == {"S4A-1h", "S4A-6h", "S4A-12.5h", "S4A-18h"} | trials
     s3_long = [s for s in steps if s["scenario"] == "S3" and s["action"] == "write" and len(s["prefix"]) == 2]
     assert s3_long and all(s["breaks"] == [1, 2] for s in s3_long)
-    s4b = [(s["at"] / research.H, len(s["prefix"])) for s in steps if s["probe"] == "S4B" and s["action"] == "read"]
-    assert s4b == [(11, 1), (13, 2), (23, 2)]  # the short-read extension arm, no short write
+
+    def reads(probe: str) -> list:
+        return [
+            (s["at"] / research.H, len(s["prefix"])) for s in steps if s["probe"] == probe and s["action"] == "read"
+        ]
+
+    # each end point on its own salt: a trial with the short read, a control without it; no short write in S4
+    assert reads("S4B-13h") == [(11, 1), (13, 2)] and reads("S4B-23h") == [(11, 1), (23, 2)]
+    assert reads("S4B-ctl-13h") == [(13, 2)] and reads("S4B-ctl-23h") == [(23, 2)]
 
     r, fake = runner(tmp_path / "run")
     assert r.run({"S3", "S4"}) == 0
@@ -181,7 +190,7 @@ def test_s3_and_s4_put_the_cache_boundaries_where_each_arm_needs_them(tmp_path: 
         full = research.prefix_text(r_id, step["prefix"])
         assert bounds == ([short, full] if step["breaks"] == [1, 2] else [full])
     recs = records(tmp_path / "run")
-    s4b_short = next(rec for rec in recs if rec["probe"] == "S4B" and rec["action"] == "read")
+    s4b_short = next(rec for rec in recs if rec["probe"] == "S4B-13h" and rec["action"] == "read")
     assert s4b_short["hours_after_write"] == 11  # measured from the long write, the probe's only write
     report = (tmp_path / "run" / "REPORT.md").read_text()
     for arm in ("S3", "S4"):
@@ -242,7 +251,7 @@ def test_unknown_prices_are_rejected_and_smoke_is_guarded(tmp_path: Path, capsys
 def test_a_torn_last_line_is_repaired_and_its_spend_counted_before_the_step_runs_again(tmp_path: Path):
     run_dir = tmp_path / "run"
     r, fake = runner(run_dir)
-    assert r.run({"S2"}) == 0 and len(fake.calls) == 4
+    assert r.run({"S2"}) == 0 and len(fake.calls) == 10
     path = run_dir / "records.jsonl"
     lines = path.read_text().splitlines(keepends=True)
     lost = json.loads(lines[-1])
@@ -254,7 +263,7 @@ def test_a_torn_last_line_is_repaired_and_its_spend_counted_before_the_step_runs
     assert len(fake2.calls) == 1  # only the step whose record was lost
     assert path.read_text().endswith("\n") and (run_dir / "records.torn").is_file()
     recs = records(run_dir)  # every line parses: the new record did not join the fragment
-    assert len(recs) == 4 and len(research.load_records(run_dir)) == 4
+    assert len(recs) == 10 and len(research.load_records(run_dir)) == 10
     state = json.loads((run_dir / "schedule.json").read_text())
     assert state["spent_usd"] == pytest.approx(sum(rec["cost_usd"] for rec in recs) + pending["estimate_usd"])
 
@@ -319,53 +328,98 @@ def rec(
     } | kw
 
 
-def test_extension_is_attributed_only_against_a_control_that_missed_at_a_comparable_age():
-    s2 = [rec("S2", "write", 0, written=1), rec("S2", "read", 11, cached=1), rec("S2", "read", 13, cached=1)]
-    alone = " ".join(research.implications("S2", s2))
-    assert "insufficient data" in alone and "a read extends" not in alone
-    # An entry that naturally lives 13.5 h gives the 11 h and 13 h hits and a 14 h control miss: inconclusive.
-    later_miss = [rec("S1-55k-14h", "read", 14.02, written=1), rec("S1-5k-12.5h", "read", 12.5, tokens=5_000)]
-    text = " ".join(research.implications("S2", s2, s2 + later_miss))
-    assert "inconclusive" in text and "a read extends" not in text
-    # A control of the same size that had already missed at 12.5 h supports the claim.
-    earlier_miss = [rec("S1-55k-12.5h", "read", 12.5, written=1)]
-    assert "a read extends the entry" in " ".join(research.implications("S2", s2, s2 + earlier_miss))
-    hit = [rec("S1-55k-12.5h", "read", 12.5, written=1), rec("S1-55k-14h", "read", 14, cached=1)]
-    assert "does not show" in " ".join(research.implications("S2", s2, s2 + hit))
-    # S4 B: the long entry hit at 13 h after a short read, with no A-arm control.
-    s4b = [
-        rec("S4B", "write", 0, written=1),
-        rec("S4B", "read", 11, cached=1, tokens=5_000, prefix_key="S4B"),
-        rec("S4B", "read", 13, cached=1, prefix_key="S4B+S4B+"),
-    ]
-    assert "insufficient data" in " ".join(research.implications("S4", s4b))
-    # Its controls are the A arm's long reads (same breakpoints), not S1.
-    a_arm = [rec("S4A-12.5h", "read", 12.5, written=1, prefix_key="S4A-12.5h+S4A-12.5h+")]
-    assert "a read extends the entry" in " ".join(research.implications("S4", s4b + a_arm))
-    assert "insufficient data" in " ".join(research.implications("S4", s4b, s4b + earlier_miss))
+def trial(probe: str, end: float, early: dict | None, term: dict | None, ctl: dict | None, ctl_age=None, **kw):
+    """Reads of one extension end point: the trial's early and terminal reads and its control's terminal read; each
+    dict holds the usage of a read (None: no record)."""
+    out = []
+    if early is not None:
+        out.append(rec(f"{probe}-{end:g}h", "read", 11, planned=11, **early, **kw.get("early_kw", {})))
+    if term is not None:
+        out.append(rec(f"{probe}-{end:g}h", "read", end, planned=end, **term))
+    if ctl is not None:
+        out.append(rec(f"{probe}-ctl-{end:g}h", "read", ctl_age or end, planned=end, **ctl))
+    return out
 
 
-def test_extension_uses_the_planned_11h_read_and_only_observations_of_the_original_write():
-    controls = [rec("S1-55k-12.5h", "read", 12.5, written=1)]
-    # The 11 h read missed and wrote again: the 13 h read (2 h after that rewrite) is no earlier read and the 23 h
-    # read (12 h after it) no late observation of the original write.
-    rewritten = [
-        rec("S2", "write", 0, written=1),
-        rec("S2", "read", 11, written=1),
-        rec("S2", "read", 2, cached=1, planned=13),
-        rec("S2", "read", 12, cached=1, planned=23),
-    ]
-    text = " ".join(research.implications("S2", rewritten, rewritten + controls))
-    assert "cannot tell" in text and "extends_ttl = true" not in text
-    # The 13 h read missed and wrote again; the 23 h hit sees that rewrite, not the original entry.
-    late_rewrite = [
-        rec("S2", "write", 0, written=1),
-        rec("S2", "read", 11, cached=1),
-        rec("S2", "read", 13, written=1),
-        rec("S2", "read", 12.5, cached=1, planned=23),
-    ]
-    text = " ".join(research.implications("S2", late_rewrite, late_rewrite + controls))
-    assert "did not keep the entry" in text and "a read extends" not in text
+FULL, MISS = {"cached": 54_000}, {"written": 55_000}
+
+
+def s2(*rows) -> str:
+    return " ".join(research.implications("S2", [r for rows_ in rows for r in rows_]))
+
+
+def test_extension_needs_a_control_that_missed_at_a_comparable_age():
+    # The trial hit at 13 h after the 11 h read, its own control missed at 13 h: the read extended the entry.
+    assert "A read extends the entry" in s2(trial("S2", 13, FULL, FULL, MISS), trial("S2", 23, FULL, MISS, MISS))
+    # Without the control, or with a control read 1 h later (an entry living 13.5 h explains both): inconclusive.
+    for rows in (trial("S2", 13, FULL, FULL, None), trial("S2", 13, FULL, FULL, MISS, ctl_age=14)):
+        text = s2(rows)
+        assert "inconclusive" in text and "A read extends" not in text
+    # A control that lived as long: does not show it.
+    assert "does not show" in s2(trial("S2", 13, FULL, FULL, FULL))
+    # The early read missed, or missed and wrote the entry again: cannot tell, nothing is claimed.
+    for early in (MISS, {"cached": 0}):
+        text = s2(trial("S2", 13, early, FULL, MISS))
+        assert "cannot tell" in text and "extends_ttl = true" not in text
+    # Gone 2 h after the read: no extension. Gone 12 h after it: consistent either way.
+    assert "keep `cache_read_extends_ttl = false`" in s2(trial("S2", 13, FULL, MISS, MISS))
+    text = s2(trial("S2", 23, FULL, MISS, MISS))
+    assert "consistent with and without extension" in text and "inconclusive" in text
+
+
+def test_a_long_read_that_hit_only_its_short_start_is_no_long_prefix_hit():
+    # S3 B: the long entry is gone but the long read still hits the 5k before its first breakpoint.
+    long = {"prefix_key": "S3B+S3B+"}
+    rows = trial("S3B", 13, {"cached": 5_000, "tokens": 5_000}, {"cached": 5_000} | long, MISS | long)
+    lines = research.implications("S3", rows)
+    assert any("B: long read at 13 h after the write (S3B-13h): read." in line for line in lines)
+    assert any("the entry was gone" in line for line in lines) and not any("A read extends" in x for x in lines)
+    rows = trial("S3B", 13, {"cached": 5_000, "tokens": 5_000}, FULL | long, {"cached": 5_000} | long)
+    assert any(line.startswith("B: A read extends the entry") for line in research.implications("S3", rows))
+
+
+def natural_lifetime_runner(run_dir: Path, monkeypatch, lifetime_h: float, read_extends: bool):
+    """The fake with 12h entries that naturally live `lifetime_h`; with `read_extends` a read refreshes only the
+    entry it hit (the longest boundary it read), so a short read never refreshes the long entry."""
+    from cag_mcp import fake as fake_module
+
+    # the fake's own table only: the harness keeps judging against the documented 12 h minimum
+    monkeypatch.setattr(fake_module, "TTL_SECONDS", fake_module.TTL_SECONDS | {"12h": lifetime_h * research.H})
+    clock = research.VirtualClock(START)
+    fake = FakeClient(clock=clock, answer=lambda request: {"answer": "OK"}, read_extends_12h=read_extends)
+    return research.Runner(run_dir, fake, "gpt-6-luna", 10.0, clock, clock.sleep, dry_run=True)
+
+
+def section(report: str, sid: str) -> str:
+    return report.split(f"## {sid}\n")[1].split("\n## ")[0]
+
+
+def test_a_15h_natural_lifetime_refreshed_only_by_long_reads_is_not_attributed_to_the_short_read(
+    tmp_path: Path, monkeypatch
+):
+    r = natural_lifetime_runner(tmp_path / "run", monkeypatch, 15, read_extends=True)
+    assert r.run({"S3", "S4"}) == 0
+    report = (tmp_path / "run" / "REPORT.md").read_text()
+    s3 = section(report, "S3")
+    assert "B: short read at 11 h after the write (S3B-13h): read." in s3
+    assert "B: long read at 13 h after the write (S3B-13h): read." in s3  # alive by its natural lifetime
+    assert "B: long read at 13 h after the write (S3B-ctl-13h): read." in s3  # and so is its control
+    assert "B: A control without the short read at 11 h lived as long" in s3
+    for sid in ("S3", "S4"):
+        assert "A read extends" not in section(report, sid)
+
+
+def test_an_independent_comparison_shows_a_read_that_extends_the_entry(tmp_path: Path, monkeypatch):
+    r = natural_lifetime_runner(tmp_path / "ext", monkeypatch, 12, read_extends=True)
+    assert r.run({"S2"}) == 0
+    text = section((tmp_path / "ext" / "REPORT.md").read_text(), "S2")
+    assert "the control without the read at 11 h was [no read, write] at 13 h" in text
+    assert "A read extends the entry" in text
+    # The same schedule against entries that a read does not refresh.
+    r = natural_lifetime_runner(tmp_path / "plain", monkeypatch, 12, read_extends=False)
+    assert r.run({"S2"}) == 0
+    text = section((tmp_path / "plain" / "REPORT.md").read_text(), "S2")
+    assert "did not keep the entry past the minimum TTL" in text and "A read extends" not in text
 
 
 def test_s6_without_cache_activity_reports_no_write():
@@ -397,21 +451,33 @@ def test_s7_reports_zero_successful_replicas_as_observed():
     assert "1 of 1 successful parallel cold requests billed a write." in lines
     assert any("4 of 5 copies failed" in line and "not establish" in line for line in lines)
     assert not any("serialized the cold start" in line for line in lines)
+    # A retry may have found the entry warm: the count stays, the serialization inference goes.
+    retried = [
+        rec("S7", "parallel", 0, written=int(i == 0), cached=int(i > 0), replica=i, retry=True) for i in range(5)
+    ]
+    lines = research.implications("S7", retried)
+    assert "1 of 5 successful parallel cold requests billed a write." in lines
+    assert any("sent again after an interrupted attempt" in line for line in lines)
+    assert not any("serialized" in line or "not establish" in line for line in lines)
 
 
 class Failing:
-    """A client whose every request fails with `error`, e.g. a timeout after the request may have arrived."""
+    """A client whose every request fails with `error`, e.g. a timeout after the request may have arrived, or, with
+    NO_USAGE, returns an SDK response without `usage` (the SDK types allow it)."""
 
-    def __init__(self, error: Exception):
+    def __init__(self, error):
         self.error, self.calls, self.responses = error, [], self
 
     def create(self, **request):
         self.calls.append(request)
+        if self.error is NO_USAGE:
+            return Response.model_construct(id="resp_x", object="response", status="failed", output=[], usage=None)
         raise self.error
 
 
 REQUEST = httpx.Request("POST", "https://api.openai.com/v1/responses")
 TIMEOUT = openai.APITimeoutError(request=REQUEST)
+NO_USAGE = object()
 
 
 def failing_runner(run_dir: Path, error: Exception, clock=None):
@@ -425,9 +491,10 @@ def s2_estimate(r) -> float:
     return r.estimate(r.request(state["run_id"], state["steps"][0]))
 
 
-def test_an_ambiguous_timeout_is_charged_at_the_estimate_and_stops_the_next_call(tmp_path: Path):
+@pytest.mark.parametrize("error", [TIMEOUT, NO_USAGE], ids=["timeout", "no-usage"])
+def test_an_ambiguous_failure_is_charged_at_the_estimate_and_stops_the_next_call(tmp_path: Path, error):
     run_dir = tmp_path / "run"
-    r, client = failing_runner(run_dir, TIMEOUT)
+    r, client = failing_runner(run_dir, error)
     est = s2_estimate(r)  # every S2 request has the same size
     r.max_usd = 1.5 * est
     assert r.run({"S2"}) == 2
@@ -436,7 +503,7 @@ def test_an_ambiguous_timeout_is_charged_at_the_estimate_and_stops_the_next_call
     assert state["spent_usd"] == pytest.approx(est) and state["stopped"].startswith("--max-usd guard")
     failed = records(run_dir)[0]
     assert failed["error"] and failed["cost_usd"] == pytest.approx(est) and failed["cost_estimated"]
-    assert "(estimate: failed, may be billed)" in (run_dir / "REPORT.md").read_text()
+    assert "(estimate: billing unknown)" in (run_dir / "REPORT.md").read_text()
     # On resume the estimate stays in the reconciled spend: a healthy client still gets no request.
     r2, fake = runner(run_dir, max_usd=1.5 * est, clock=research.VirtualClock(START + research.H))
     assert r2.run({"S2"}) == 2 and fake.calls == []
@@ -447,12 +514,13 @@ def test_a_refused_request_is_not_charged(tmp_path: Path):
     refused = openai.BadRequestError("bad request", response=httpx.Response(400, request=REQUEST), body=None)
     r, client = failing_runner(tmp_path / "run", refused)
     r.max_usd = 1.5 * s2_estimate(r)
-    assert r.run({"S2"}) == 0 and len(client.calls) == 4
+    assert r.run({"S2"}) == 0 and len(client.calls) == 10
     assert r.spent == 0 and not any(rec.get("cost_usd") for rec in records(tmp_path / "run"))
 
 
-def test_smoke_charges_an_ambiguous_timeout(tmp_path: Path):
-    r, client = failing_runner(tmp_path / "s", TIMEOUT)
+@pytest.mark.parametrize("error", [TIMEOUT, NO_USAGE], ids=["timeout", "no-usage"])
+def test_smoke_charges_an_ambiguous_failure(tmp_path: Path, error):
+    r, client = failing_runner(tmp_path / "s", error)
     est = r.estimate(
         r.request("abcdef012345", {"action": "write", "ttl": "12h", "probe": "smoke", "prefix": [["smoke", 2_000]]})
     )

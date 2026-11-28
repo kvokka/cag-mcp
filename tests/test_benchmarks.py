@@ -157,7 +157,8 @@ def test_a_failed_level_0_or_a_drifting_row_is_not_a_measured_overlay():
     assert "nothing was read" in rows[4]["not_measured"]
     assert (
         rows[5]["not_measured"]
-        == "only part of the cached base was read (1,024 of the 2,000 tokens the provider counts up to its cache breakpoint)"
+        == "only part of the cached base was read (1,024 of the 2,000 tokens the provider counts up to its cache "
+        "breakpoint)"
     )
 
 

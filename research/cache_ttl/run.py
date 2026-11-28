@@ -706,11 +706,12 @@ def _rows(records: list[dict[str, Any]], **match: Any) -> list[dict[str, Any]]:
 
 
 def _lifetime(reads: list[dict[str, Any]], ttl: str, label: str, rows: list[dict[str, Any]]) -> list[str]:
-    """Lifetime claims from `reads` whose original write was observed and reached its breakpoint (`_wrote`; a
-    partial write leaves an entry of another size than the label) and whose probe (in `rows`) was never sent again
+    """Lifetime claims from `reads` whose original write was observed, billed in the `ttl` tier and reached its
+    breakpoint (`_wrote`; a partial write leaves an entry of another size than the label, a write in another tier one
+    of another lifetime) and whose probe (in `rows`) was never sent again
     after an interrupted attempt: a lost request may have written or read the entry."""
     replayed = {r["probe"] for r in rows if r.get("retry")}
-    excluded = [r for r in reads if _ages(r) is None or r["probe"] in replayed or not _wrote(rows, r)]
+    excluded = [r for r in reads if _ages(r) is None or r["probe"] in replayed or not _wrote(rows, r, ttl)]
     reads = [r for r in reads if r not in excluded]
     partial = [r for r in reads if _state(r, rows) == "partial"]
     hit = [r for r in reads if _state(r, rows) == "full"]
@@ -719,8 +720,8 @@ def _lifetime(reads: list[dict[str, Any]], ttl: str, label: str, rows: list[dict
     if excluded:
         out.append(
             f"{label}: {len(excluded)} reads ({', '.join(r['probe'] for r in excluded)}) are left out of the lifetime: "
-            "their original write was not observed or did not reach its breakpoint, or their probe was sent again "
-            "after an interrupted attempt."
+            f"their original write was not observed, did not reach its breakpoint or was not billed in the {ttl} "
+            "tier, or their probe was sent again after an interrupted attempt."
         )
     if partial:
         out.append(
@@ -766,33 +767,48 @@ def _planned_h(r: dict[str, Any]) -> float:
     return float(r["step"].split("@", 1)[1].split("h:", 1)[0])
 
 
-def _wrote(rows: list[dict[str, Any]], read: dict[str, Any]) -> bool:
-    """A successful write (or prewarm) step billed a write of the prefix that `read` reads and reached its breakpoint
-    (`_reached`): only then is the entry the one the step was meant to write, comparable with another arm's."""
+def _billed_in(r: dict[str, Any], ttl: str) -> bool:
+    """Whether `r` billed a write and the usage's per-TTL split puts all of it in the `ttl` tier: a write billed in
+    another tier, or with no split, leaves an entry whose lifetime the `ttl` comparison does not describe."""
+    u = r.get("usage") or {}
+    return bool(u.get("written")) and u.get(f"written_{ttl}") == u["written"]
+
+
+def _wrote(rows: list[dict[str, Any]], read: dict[str, Any], ttl: str | None = None) -> bool:
+    """A successful write (or prewarm) step billed a write of the prefix that `read` reads, all of it in the `ttl` tier
+    (by default the read's own), and reached its breakpoint (`_reached`): only then is the entry the one the step was
+    meant to write, comparable with another arm's."""
     return any(
         r["action"] in ("write", "prewarm")
         and r["prefix_key"] == read["prefix_key"]
-        and r.get("usage", {}).get("written")
+        and _billed_in(r, ttl or read["ttl"])
         and _reached(r)
         for r in rows
     )
 
 
 def _unprepared(rows: list[dict[str, Any]]) -> str | None:
-    """Why an S3 B arm's entries were not prepared as planned, or None: its separate short write must have written its
-    whole prefix, and its long write must have read that whole entry and written the rest up to its own breakpoint.
+    """Why an S3 arm's entries were not prepared as planned, or None: its separate short write must have written its
+    whole prefix, and its long write must have read that whole entry and written the rest up to its own breakpoint,
+    each write billed in its step's TTL tier.
     A long write that wrote both boundaries after the short write failed leaves entries of another history (written
     together, not by separate writes), so the trial and its control no longer differ only by the early read. S4 never
     writes the short prefix on its own, and S2 has one prefix: neither is checked here."""
     if not rows or rows[0]["scenario"] != "S3":
         return None
     writes = [r for r in rows if r["action"] == "write" and "error" not in r and not r.get("retry")]
-    short = [r for r in writes if "+" not in r["prefix_key"] and r["usage"]["written"] and _reached(r)]
+    short = [r for r in writes if "+" not in r["prefix_key"] and _billed_in(r, r["ttl"]) and _reached(r)]
     if not short:
-        return "its separate short write was not observed to write its whole prefix"
+        return "its separate short write was not observed to write its whole prefix in its TTL tier"
     left = short[0]["usage"]["cached"] + short[0]["usage"]["written"]
-    if not any("+" in r["prefix_key"] and _reached(r) and r["usage"]["cached"] >= left for r in writes):
-        return "its long write was not observed to read the whole short entry and write the rest up to its breakpoint"
+    if not any(
+        "+" in r["prefix_key"] and _reached(r) and _billed_in(r, r["ttl"]) and r["usage"]["cached"] >= left
+        for r in writes
+    ):
+        return (
+            "its long write was not observed to read the whole short entry and write the rest up to its breakpoint "
+            "in its TTL tier"
+        )
     return None
 
 
@@ -821,7 +837,8 @@ def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tup
     if not _wrote(trial, t):
         return (
             "unknown",
-            f"{at}: no billed write of the tested prefix that reached its breakpoint was recorded for the trial.",
+            f"{at}: no write of the tested prefix billed in the 12h tier that reached its breakpoint was recorded for "
+            "the trial.",
         )
     if why := _unprepared(trial):
         return "unknown", f"{at}: in the trial {why}, so its entries are not those the plan compares."
@@ -868,8 +885,8 @@ def _verdict(what: str, end: int, trial: list[dict], control: list[dict]) -> tup
     if not _wrote(control, c):
         return (
             "unknown",
-            f"{at}: {seen}; no billed write of the tested prefix that reached its breakpoint was recorded for the "
-            "control.",
+            f"{at}: {seen}; no write of the tested prefix billed in the 12h tier that reached its breakpoint was "
+            "recorded for the control.",
         )
     if why := _unprepared(control):
         return "unknown", f"{at}: {seen}; in the control {why}, so it is not a control of the same writes."
@@ -966,11 +983,14 @@ def _arms(records: list[dict[str, Any]], sid: str) -> list[str]:
         ]
         # the widest distance the two requests' call boundaries allow between what they saw, unrounded
         apart = max(abs(lg["actual_ts"] - s["actual_ts"]), _done(lg) - s["actual_ts"], _done(s) - lg["actual_ts"])
+        unprepared = _unprepared(rows)  # S3: two separate writes, the long one reading the short entry
         why = (
             "a request of the probe was sent again after an interrupted attempt"
             if any(r.get("retry") for r in rows)
-            else "no billed original write that reached its breakpoint was recorded"
+            else "no original write billed in its TTL tier that reached its breakpoint was recorded"
             if not (_wrote(rows, lg) and (sid == "S4" or _wrote(rows, s)))  # S4 never writes the short prefix alone
+            else f"{unprepared}, so the probe's entries are not those the plan pairs"
+            if unprepared
             else "; ".join(partial)
             if partial
             else f"the reads ran up to {apart:.0f} s apart, more than {PAIR_SECONDS} s"
@@ -1039,7 +1059,7 @@ def _live_prewarm(rows: list[dict[str, Any]]) -> list[str]:
             for r in probe
             if r is not pw
             and "error" not in r
-            and r["usage"]["written"]
+            and _billed_in(r, "12h")
             and _reached(r)
             and r["actual_ts"] < pw["actual_ts"]
         ]
@@ -1049,8 +1069,8 @@ def _live_prewarm(rows: list[dict[str, Any]]) -> list[str]:
             continue
         if not prior:
             out.append(
-                f"{head}: no earlier write that reached its breakpoint was observed, so it says nothing about a live "
-                "entry."
+                f"{head}: no earlier write billed in the 12h tier that reached its breakpoint was observed, so it says "
+                "nothing about a live entry."
             )
             continue
         lo, hi = _between(max(prior, key=lambda r: r["actual_ts"]), pw)  # from that write's call boundaries
@@ -1104,10 +1124,11 @@ def _prewarm(records: list[dict[str, Any]]) -> list[str]:
         hit, miss = (pw, c) if states[id(pw)] == "full" else (c, pw)
         if any(r.get("retry") for r in records if r["probe"] in (pw["probe"], c["probe"])):
             kind, line = "unusable", line + " (not counted: a request was sent again after an interrupted attempt)."
-        elif not (_wrote(records, pw) and _wrote(records, c)) or _ages(pw) is None or _ages(c) is None:
+        elif not (_wrote(records, pw, "12h") and _wrote(records, c, "12h")) or _ages(pw) is None or _ages(c) is None:
             kind, line = (
                 "unusable",
-                line + " (not counted: no billed original write that reached its breakpoint was recorded).",
+                line
+                + " (not counted: no original write billed in the 12h tier that reached its breakpoint was recorded).",
             )
         elif partial := [r for r in (pw, c) if states[id(r)] == "partial"]:
             kind, line = (
@@ -1202,9 +1223,9 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
                     "reached the provider, at or before this one, so the entry it read may come from a lost write: "
                     "this cannot show whether a tail bills the prefix again."
                     if any(ts <= r["actual_ts"] for ts in lost)
-                    else "no earlier write of the prefix that reached its breakpoint was observed, so this cannot show "
-                    "whether a tail bills the prefix again."
-                    if ages is None or not _wrote(_before(r, rows), r)
+                    else "no earlier write of the prefix billed in the 12h tier that reached its breakpoint was "
+                    "observed, so this cannot show whether a tail bills the prefix again."
+                    if ages is None or not _wrote(_before(r, rows), r, "12h")
                     else f"it is not shown to have read the whole prefix ({_cover(r, rows)}), so this cannot show "
                     "whether a tail bills the prefix again."
                     if state == "partial"

@@ -678,8 +678,8 @@ def apply_edits(root: Path, files: dict[str, str], edits: list[dict], level: int
         if level:  # the facts are scored at every level; run_overlay checks every level before it asks
             if missing := [k for k in ("old_fact", "new_fact") if not isinstance(e.get(k), str) or not e[k].strip()]:
                 raise SystemExit(
-                    f"edit {e['id']}: no {' or '.join(f'`{k}`' for k in missing)}: the fact the question asks about, as "
-                    "the `old` and the `new` text state it"
+                    f"edit {e['id']}: no {' or '.join(f'`{k}`' for k in missing)}: the fact the question asks "
+                    "about, as the `old` and the `new` text state it"
                 )
             was, now = _norm(e["old_fact"]), _norm(e["new_fact"])
             if was not in old.casefold() or was in new_fact.casefold():

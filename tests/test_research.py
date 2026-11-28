@@ -335,7 +335,9 @@ def rec(
     **kw,
 ):
     scenario = probe.split("-")[0][:2]
+    tier = kw.get("ttl", "12h")  # the write billed in the step's own tier, as the per-TTL split reports it
     usage = {"input": tokens, "cached": cached, "written": written, "output": 1}
+    usage |= {"written_30m": written if tier == "30m" else 0, "written_12h": written if tier == "12h" else 0}
     return {
         "step": f"{probe}@{hours if planned is None else planned:g}h:{action}:0",
         "probe": probe,
@@ -411,7 +413,7 @@ def test_a_control_miss_counts_only_at_or_before_the_trials_hit_and_after_record
     rows = trial("S2", 13, FULL, FULL, MISS)
     for drop in ("S2-13h", "S2-ctl-13h"):
         text = s2([r for r in rows if not (r["probe"] == drop and r["action"] == "write")])
-        assert "no billed write of the tested prefix" in text and "A read extends" not in text
+        assert "no write of the tested prefix billed in the 12h tier" in text and "A read extends" not in text
     for i in range(len(rows)):
         text = s2([r | {"retry": True} if j == i else r for j, r in enumerate(rows)])
         assert "sent again after an interrupted attempt" in text and "A read extends" not in text
@@ -468,7 +470,10 @@ def test_an_incomplete_canary_comparison_is_no_stand_in():
     # A replayed probe, or one without its original write, keeps its tokens in the report but is not counted.
     for broken, why in (
         ([r | {"retry": True} if r["probe"] == "S3A-18h" else r for r in complete], "interrupted attempt"),
-        ([r for r in complete if not (r["probe"] == "S3A-18h" and r["action"] == "write")], "no billed original"),
+        (
+            [r for r in complete if not (r["probe"] == "S3A-18h" and r["action"] == "write")],
+            "no original write billed in its TTL tier",
+        ),
     ):
         lines = research.implications("S3", broken)
         assert ": agree (both gone) (not counted: " in pair_line(lines, 18) and why in pair_line(lines, 18)
@@ -826,7 +831,7 @@ def test_s6_without_an_observed_write_makes_no_billing_claim():
     s6[1]["uncached"] = 55_000
     line = next(line for line in research.implications("S6", s6) if line.startswith("tail"))
     assert (
-        "no earlier write of the prefix that reached its breakpoint was observed" in line
+        "no earlier write of the prefix billed in the 12h tier that reached its breakpoint was observed" in line
         and "billed again as a write" not in line
     )
 
@@ -1271,7 +1276,7 @@ def test_lifetime_and_prewarm_inferences_hold_across_the_write_span():
     text = " ".join(research.implications("S1", s1))
     assert "Reads hit past 12h" not in text and "No read missed before" not in text
     assert "may lie on either side of the 12h minimum (11.75 to 12.25 h)" in text
-    s1[1]["usage"] |= {"cached": 0, "written": 55_000}
+    s1[1]["usage"] |= {"cached": 0, "written": 55_000, "written_12h": 55_000}
     assert "A read missed at an age that may lie within the documented 12h minimum" in " ".join(
         research.implications("S1", s1)
     )
@@ -1414,10 +1419,15 @@ def test_s4_requests_that_all_stop_short_of_their_breakpoints_count_for_nothing(
     text = s4_runner(tmp_path / "short", lambda inp, prefix: prefix, shortfall=shortfall)
     for t in (1, 6, 12.5, 18):
         line = next(x for x in text.splitlines() if x.startswith(f"- A, planned {t:g} h"))
-        assert "(not counted: no billed original write that reached its breakpoint was recorded)." in line
+        assert (
+            "(not counted: no original write billed in its TTL tier that reached its breakpoint was recorded)." in line
+        )
     assert "stand in" not in text and "A: 0 of 4 scheduled pairs are complete and valid" in text
     verdict = next(x for x in text.splitlines() if x.startswith("- B: end point 13 h"))
-    assert "no billed write of the tested prefix that reached its breakpoint was recorded for the trial" in verdict
+    assert (
+        "no write of the tested prefix billed in the 12h tier that reached its breakpoint was recorded for the trial"
+        in verdict
+    )
     assert "did not restart" not in text and "supports extension" not in text
     assert "Extension is inconclusive" in text
     # the control: requests that reach their breakpoints, and the same reads count
@@ -1438,7 +1448,8 @@ def test_a_partial_tail_write_neither_rebills_nor_shrinks_the_prefix():
     assert "it is not shown to have read the whole prefix (cached 1,024 of the 55,000 tokens counted" in lines[1]
     assert "the prefix was not billed again" not in lines[1]
     # the controls: a tail that writes the whole prefix again, and one that reads all of it
-    rewrote["usage"]["written"], read["usage"]["cached"] = 55_000, 55_000
+    rewrote["usage"] |= {"written": 55_000, "written_12h": 55_000}
+    read["usage"]["cached"] = 55_000
     lines = [x for x in research.implications("S6", [write, rewrote, read]) if x.startswith("tail")]
     assert "the prefix was billed again as a write within the documented minimum" in lines[0]
     assert "the prefix was not billed again as a write" in lines[1]
@@ -1461,9 +1472,12 @@ def test_a_write_short_of_its_breakpoint_is_no_original_write_and_no_rebill(cove
     # S2: the trial wrote and read `cover` of 55,007 input tokens, its control wrote all 55,000: not comparable.
     part = {"cached": cover, "tokens": 55_007, "breakpoint_tokens": 55_000}
     rows = trial("S2", 13, part, part, MISS)
-    rows[0]["usage"] |= {"input": 55_007, "written": cover}
+    rows[0]["usage"] |= {"input": 55_007, "written": cover, "written_12h": cover}
     text = s2(rows)
-    assert "no billed write of the tested prefix that reached its breakpoint was recorded for the trial" in text
+    assert (
+        "no write of the tested prefix billed in the 12h tier that reached its breakpoint was recorded for the trial"
+        in text
+    )
     assert "supports extension" not in text and "did not restart" not in text
     assert "The read at 11 h supports extension" in s2(trial("S2", 13, FULL, FULL, MISS))  # the whole-write control
     # S6: the original write, the first tail's write and the second tail's read all cover 1,024 of 55,000 tokens.
@@ -1473,10 +1487,17 @@ def test_a_write_short_of_its_breakpoint_is_no_original_write_and_no_rebill(cove
         rec("S6", "tail", 1, cached=cover, uncached=rest),
     ]
     lines = [x for x in research.implications("S6", s6) if x.startswith("tail")]
-    assert all("no earlier write of the prefix that reached its breakpoint was observed" in x for x in lines)
+    assert all(
+        "no earlier write of the prefix billed in the 12h tier that reached its breakpoint was observed" in x
+        for x in lines
+    )
     assert not any("billed again" in x or "billed as ordinary input" in x for x in lines)
-    s6[0]["usage"]["written"] = 55_000  # the control: an original write that reached its breakpoint
-    s6[1]["usage"]["written"], s6[2]["usage"]["cached"] = 55_000, 55_000
+    s6[0]["usage"] |= {
+        "written": 55_000,
+        "written_12h": 55_000,
+    }  # the control: an original write that reached its breakpoint
+    s6[1]["usage"] |= {"written": 55_000, "written_12h": 55_000}
+    s6[2]["usage"]["cached"] = 55_000
     lines = [x for x in research.implications("S6", s6) if x.startswith("tail")]
     assert "the prefix was billed again as a write within the documented minimum" in lines[0]
     assert "the prefix was not billed again as a write" in lines[1]
@@ -1485,7 +1506,10 @@ def test_a_write_short_of_its_breakpoint_is_no_original_write_and_no_rebill(cove
     line = next(x for x in research.implications("S5", live) if x.startswith("S5-live prewarm ["))
     assert f"it wrote {cover:,} tokens but is not shown to have reached its breakpoint" in line
     assert "wrote it again" not in line and "wrote a new one" not in line
-    live[1]["usage"]["written"] = 55_000  # the control: a prewarm that wrote the whole entry again
+    live[1]["usage"] |= {
+        "written": 55_000,
+        "written_12h": 55_000,
+    }  # the control: a prewarm that wrote the whole entry again
     line = next(x for x in research.implications("S5", live) if x.startswith("S5-live prewarm ["))
     assert "within the documented minimum: it found no entry and wrote it again" in line
     # S1: a read after a write of 1,024 of 55,000 tokens is left out of the lifetime of a 55,000-token entry.
@@ -1504,13 +1528,16 @@ def test_the_same_usage_is_a_whole_prefix_only_against_the_providers_count(tmp_p
         for r in rows:
             if r["probe"] == "S2-13h":
                 r["usage"]["input"], r["breakpoint_tokens"] = 55_007, count
-        rows[0]["usage"]["written"] = 54_800
+        rows[0]["usage"] |= {"written": 54_800, "written_12h": 54_800}
         return s2(rows)
 
     assert "The read at 11 h supports extension" in report(54_800)
     for count in (55_000, None):
         text = report(count)
-        assert "no billed write of the tested prefix that reached its breakpoint was recorded for the trial" in text
+        assert (
+            "no write of the tested prefix billed in the 12h tier that reached its breakpoint was recorded for the trial"
+            in text
+        )
         assert "supports extension" not in text and "did not restart" not in text
     # the runner records the count of each request's prefix alone, as the fake bills its whole prefix
     r, _ = runner(tmp_path)
@@ -1543,3 +1570,68 @@ def test_an_s3_arm_whose_entries_were_written_together_is_no_control_of_separate
     r = shaped_runner(tmp_path / "separate", lifetime, None)
     assert r.run({"S3"}) == 0
     assert "B: The short read at 11 h supports extension" in (r.run_dir / "REPORT.md").read_text()
+
+
+def test_an_s3_canary_whose_long_write_wrote_both_entries_is_no_pair(tmp_path: Path):
+    # Each S3 A short write succeeds, then its entry is gone before the long write, which reads nothing and writes
+    # both boundaries at once (4,995 + 49,986 tokens with zero cached): the two entries were prepared together, not
+    # by separate writes, so no A pair is the one the plan compares.
+    r, fake = runner(tmp_path / "joint")
+    create = fake.responses.create
+
+    def lose_the_short_entry(**req):
+        key = req["prompt_cache_key"]
+        if "-S3A-" in key and len(req["input"][0]["content"]) == 2 and fake.clock() < START + 60:
+            fake.cache = {k: v for k, v in fake.cache.items() if k[1] != key}
+        return create(**req)
+
+    fake.responses.create = lose_the_short_entry
+    assert r.run({"S3"}) == 0
+    rows = [x for x in records(r.run_dir) if x["probe"].startswith("S3A-") and x["action"] == "write"]
+    assert all(x["usage"]["cached"] == 0 and x["usage"]["written"] for x in rows if "+" in x["prefix_key"])
+    text = section((r.run_dir / "REPORT.md").read_text(), "S3")
+    assert text.count("(not counted: its long write was not observed to read the whole short entry") == 4
+    assert "A: 0 of 4 scheduled pairs are complete and valid: insufficient data" in text
+    assert "could stand in" not in text
+    # the controls: the healthy S3 run, and S4, whose plan has no separate short write
+    r, _ = runner(tmp_path / "separate")
+    assert r.run({"S3", "S4"}) == 0
+    report = (r.run_dir / "REPORT.md").read_text()
+    assert "A: 4 of 4 scheduled pairs are complete and valid" in section(report, "S3")
+    assert "A: 4 of 4 scheduled pairs are complete and valid" in section(report, "S4")
+
+
+def test_a_write_billed_in_another_tier_qualifies_no_comparison():
+    # Every request asked for 12h; the provider billed the S2 controls' writes at 30m. The trials lived 24 h without
+    # a refresh, so a control of another tier is no control of the same writes.
+    def billed_30m(rows: list[dict], probe: str) -> list[dict]:
+        for r in rows:
+            if r["probe"] == probe and r["action"] == "write":
+                r["usage"] |= {"written_30m": r["usage"]["written"], "written_12h": 0}
+        return rows
+
+    text = s2(billed_30m(trial("S2", 13, FULL, FULL, MISS), "S2-ctl-13h"))
+    assert (
+        "no write of the tested prefix billed in the 12h tier that reached its breakpoint was recorded for the control"
+        in text
+    )
+    assert "supports extension" not in text
+    text = s2(billed_30m(trial("S2", 13, FULL, FULL, MISS), "S2-13h"))
+    assert "recorded for the trial" in text and "supports extension" not in text
+    # a write with no per-TTL split is of an unknown tier
+    rows = trial("S2", 13, FULL, FULL, MISS)
+    rows[1]["usage"] |= {"written_30m": 0, "written_12h": 0}
+    assert "supports extension" not in s2(rows)
+    # the control: the same writes, all billed at 12h
+    assert "The read at 11 h supports extension" in s2(trial("S2", 13, FULL, FULL, MISS))
+    # S1: a read of an entry written at 30m is left out of the 12h lifetime; the 12h-billed control counts
+    s1 = [
+        rec("S1-55k-6h", "write", 0, written=55_000, ttl="30m") | {"ttl": "12h"},
+        rec("S1-55k-6h", "read", 6, cached=55_000),
+    ]
+    text = " ".join(research.implications("S1", s1))
+    assert "1 reads (S1-55k-6h) are left out of the lifetime" in text and "not billed in the 12h tier" in text
+    assert "reads that hit at none" in text
+    s1[0] = rec("S1-55k-6h", "write", 0, written=55_000)
+    text = " ".join(research.implications("S1", s1))
+    assert "left out" not in text and "reads that hit at 6 h" in text

@@ -596,22 +596,38 @@ def _before(r: dict[str, Any], rows: list[dict[str, Any]]) -> list[dict[str, Any
     return [x for x in rows[:i] if x["probe"] == r["probe"] and "error" not in x]
 
 
-def _reached(r: dict[str, Any]) -> bool:
+def _count(r: dict[str, Any], rows: list[dict[str, Any]] = ()) -> int | None:
+    """The provider's count of `r`'s request cut after its last breakpoint (`breakpoint_tokens`, from
+    `provider.prefix_tokens`); when its own count is missing (the count endpoint failed, say on a resumed run), the
+    largest count recorded in `rows` for the same rendered prefix (its probe and prefix): the same text counts alike."""
+    if r.get("breakpoint_tokens") is not None:
+        return r["breakpoint_tokens"]
+    same = [
+        x["breakpoint_tokens"]
+        for x in rows
+        if x.get("probe") == r["probe"]
+        and x["prefix_key"] == r["prefix_key"]
+        and x.get("breakpoint_tokens") is not None
+    ]
+    return max(same, default=None)
+
+
+def _reached(r: dict[str, Any], rows: list[dict[str, Any]] = ()) -> bool:
     """Whether the successful request `r` read or wrote everything up to its last breakpoint: its cached plus written
-    tokens are exactly the provider's count of the request cut after it (`breakpoint_tokens`, from
-    `provider.prefix_tokens`, `provider.whole_prefix`). Uncached input alone cannot show this: the same usage comes
-    from a whole prefix and a tail or from a shorter cached span and more uncached input. Without a count, or with
-    usage above it (`_contradicts`), nothing is shown."""
+    tokens are exactly the provider's count of the request cut after it (`_count`, `provider.whole_prefix`). Uncached
+    input alone cannot show this: the same usage comes from a whole prefix and a tail or from a shorter cached span and
+    more uncached input. Without a count, or with usage above it (`_contradicts`), nothing is shown."""
     u = r.get("usage") or {}
     if "error" in r or "input" not in u:
         return False
-    return provider.whole_prefix(u["cached"], u["written"], r.get("breakpoint_tokens")) is True
+    return provider.whole_prefix(u["cached"], u["written"], _count(r, rows)) is True
 
 
-def _contradicts(r: dict[str, Any]) -> bool:
-    """Whether `r` read or wrote more tokens than the provider counts up to its breakpoint, which is at least the
-    size of that prefix: its usage and the count contradict each other, so neither gives the size."""
-    u, count = r.get("usage") or {}, r.get("breakpoint_tokens")
+def _contradicts(r: dict[str, Any], rows: list[dict[str, Any]] = ()) -> bool:
+    """Whether `r` read or wrote more tokens in all (cached plus written, a miss's write included) than the provider
+    counts up to its breakpoint (`_count`), which is at least the size of that prefix: its usage and the count
+    contradict each other, so neither gives the size, and its usage shows no state of its entry."""
+    u, count = r.get("usage") or {}, _count(r, rows)
     return "error" not in r and "input" in u and count is not None and u["cached"] + u["written"] > count
 
 
@@ -625,18 +641,17 @@ def _coverage(r: dict[str, Any], rows: list[dict[str, Any]]) -> tuple[int | None
     later request that covers fewer tokens does not shrink) and that count (an upper bound), and is undecided.
     """
     same = [x for x in _before(r, rows) if x["prefix_key"] == r["prefix_key"]] + [r]
-    if bad := [x for x in same if _contradicts(x)]:
+    if bad := [x for x in same if _contradicts(x, rows)]:
         x = bad[0]
         return None, (
             f"a request of its prefix read or wrote {x['usage']['cached'] + x['usage']['written']:,} tokens, more "
-            f"than the {x['breakpoint_tokens']:,} the provider counts up to its breakpoint: the usage contradicts the "
+            f"than the {_count(x, rows):,} the provider counts up to its breakpoint: the usage contradicts the "
             "count, so the size of its breakpoint is undecided"
         )
-    if proof := [x for x in same if _reached(x)]:  # the largest count, should blocks split the prefix differently
-        counts = [x["breakpoint_tokens"] for x in proof + [r] if x.get("breakpoint_tokens") is not None]
-        return max(counts), "counted up to its breakpoint"
+    if proof := [x for x in same if _reached(x, rows)]:  # the largest count, should blocks split the prefix differently
+        return max(_count(x, rows) for x in proof + [r] if _count(x, rows) is not None), "counted up to its breakpoint"
     reach = max((x["usage"]["cached"] + x["usage"]["written"] for x in same if "usage" in x), default=0)
-    count = r.get("breakpoint_tokens")
+    count = _count(r, rows)
     bound = f"at most {count:,} by the provider's count up to its breakpoint" if count is not None else "never counted"
     return None, (
         f"no observed request of its prefix reached the size of its breakpoint, which is at least {reach:,} (the most "
@@ -647,16 +662,20 @@ def _coverage(r: dict[str, Any], rows: list[dict[str, Any]]) -> tuple[int | None
 def _state(r: dict[str, Any], rows: list[dict[str, Any]]) -> str:
     """What the successful read `r` shows about its own entry: `full`, `none` or `partial`.
 
-    `full`: it read at least its prefix's coverage (`_coverage`). `none`: its entry was not read: no cached tokens,
+    `full`: it read exactly its prefix's coverage (`_coverage`). `none`: its entry was not read: no cached tokens,
     or exactly what an earlier observed request of a shorter prefix of the probe left (the 5k start of an S3 long
-    read). `partial`: anything else, also a read whose coverage nothing establishes: it shows neither a live nor a
-    gone entry. Any cached tokens, or most of the input, do not show that the whole entry was read.
+    read). `partial`: anything else, also a read whose coverage nothing establishes, or whose cached plus written
+    tokens exceed the count of its prefix (`_contradicts`, checked first: a miss that wrote more than the count is no
+    miss either): it shows neither a live nor a gone entry. Any cached tokens, or most of the input, do not show that
+    the whole entry was read.
     """
     u = r["usage"]
+    if _contradicts(r, rows):
+        return "partial"
     if not u["cached"]:
         return "none"
     cover, _ = _coverage(r, rows)
-    if cover is not None and u["cached"] >= cover:
+    if cover is not None and u["cached"] == cover:
         return "full"
     starts = {
         x["usage"]["cached"] + x["usage"]["written"]
@@ -802,7 +821,7 @@ def _wrote(rows: list[dict[str, Any]], read: dict[str, Any], ttl: str | None = N
         and "error" not in r
         and abs(r["actual_ts"] - w["actual_ts"]) < 1e-6
         and _billed_in(r, ttl or read["ttl"])
-        and _reached(r)
+        and _reached(r, rows)
         for r in rows
     )
 
@@ -817,12 +836,12 @@ def _unprepared(rows: list[dict[str, Any]]) -> str | None:
     if not rows or rows[0]["scenario"] != "S3":
         return None
     writes = [r for r in rows if r["action"] == "write" and "error" not in r and not r.get("retry")]
-    short = [r for r in writes if "+" not in r["prefix_key"] and _billed_in(r, r["ttl"]) and _reached(r)]
+    short = [r for r in writes if "+" not in r["prefix_key"] and _billed_in(r, r["ttl"]) and _reached(r, rows)]
     if not short:
         return "its separate short write was not observed to write its whole prefix in its TTL tier"
     left = short[0]["usage"]["cached"] + short[0]["usage"]["written"]
     if not any(
-        "+" in r["prefix_key"] and _reached(r) and _billed_in(r, r["ttl"]) and r["usage"]["cached"] >= left
+        "+" in r["prefix_key"] and _reached(r, rows) and _billed_in(r, r["ttl"]) and r["usage"]["cached"] >= left
         for r in writes
     ):
         return (
@@ -1092,7 +1111,7 @@ def _live_prewarm(rows: list[dict[str, Any]]) -> list[str]:
         if any((r.get("retry") or r.get("cost_estimated")) and r["actual_ts"] <= pw["actual_ts"] for r in probe):
             out.append(f"{head}: a request of the probe was lost before it, so the entry it met is unknown.")
             continue
-        if last is None or not (_billed_in(last, "12h") and _reached(last)):
+        if last is None or not (_billed_in(last, "12h") and _reached(last, probe)):
             out.append(
                 f"{head}: the latest earlier write was not observed, or did not reach its breakpoint or bill all of it "
                 "in the 12h tier, so it says nothing about a live entry."
@@ -1110,12 +1129,10 @@ def _live_prewarm(rows: list[dict[str, Any]]) -> list[str]:
                 f"{head}, {since}: it is not shown to have read the whole entry ({_cover(pw, probe)}), so this says "
                 "nothing about a prewarm on a whole live entry."
             )
-        elif u["written"] and not _reached(pw):
+        elif u["written"] and not _reached(pw, probe):
             out.append(
                 f"{head}, {since}: it wrote {u['written']:,} tokens but is not shown to have reached its breakpoint "
-                f"({_cover(pw, probe)}): "
-                + ("its usage contradicts the count" if _contradicts(pw) else "a partial write")
-                + ", which does not show that it wrote the entry again."
+                f"({_cover(pw, probe)}): a partial write, which does not show that it wrote the entry again."
             )
         elif u["written"] and hi >= ttl:
             past = "past" if lo >= ttl else "possibly past"
@@ -1265,7 +1282,7 @@ def implications(scenario: str, rows: list[dict[str, Any]], records: list[dict[s
                     if not u["written"]
                     else f"it wrote {u['written']:,} tokens and did not reach the {cover:,} tokens counted up to its "
                     "breakpoint: a partial write, which does not show that a tail bills the whole prefix again."
-                    if not _reached(r)  # `cover` is never None here: the earlier write that reached it measures it
+                    if not _reached(r, rows)  # `cover` is never None here: the write that reached it measures it
                     else f"the prefix was written again {_h(r)} after its observed write, "
                     f"{'past' if ages[0] >= ttl else 'possibly past'} the documented 12h minimum: it may simply have "
                     "expired, so this does not show that appending a tail bills it again."

@@ -1687,7 +1687,7 @@ def test_usage_above_the_providers_count_shows_no_whole_prefix(count: int):
     ]
     line = next(x for x in research.implications("S5", live) if x.startswith("S5-live prewarm ["))
     assert ("found no entry and wrote it again" in line) is agree
-    assert ("its usage contradicts the count" in line) is not agree and "a partial write" not in line
+    assert ("the usage contradicts the count" in line) is not agree and "a partial write" not in line
 
 
 @pytest.mark.parametrize("sid", ["S3", "S4"])
@@ -1723,3 +1723,58 @@ def test_a_canary_short_read_that_wrote_first_shows_no_state_of_the_long_entry(s
     lines = research.implications(sid, rows)
     assert pair_line(lines, 18).endswith(": disagree.")
     assert any("A: 3 of 4" in x and "the canary disagreed" in x for x in lines)
+
+
+@pytest.mark.parametrize("over", [True, False], ids=["one-token-over", "consistent"])
+def test_a_miss_or_a_resumed_read_above_the_count_shows_no_lifetime(over: bool):
+    # The original write covered exactly the 54,992 tokens the provider counts up to the breakpoint. A 6 h read that
+    # cached nothing and wrote 54,993 contradicts that count: it is no miss, and no early expiry. On a run resumed
+    # with the count endpoint down, a read without a count of its own that cached 54,993 is checked against the count
+    # recorded for the same prefix: no whole hit, and no advice against warm-up. One token less is the control.
+    n = 54_992 + over
+    early = [
+        rec("S1-55k-6h", "write", 0, written=54_992, tokens=54_992),
+        rec("S1-55k-6h", "read", 6, written=n, tokens=54_992),
+    ]
+    text = " ".join(research.implications("S1", early))
+    assert ("entries can die early" in text) is not over
+    assert ("reads not shown to have taken their whole entry" in text) is over
+    assert ("the usage contradicts the count" in text) is over
+    resumed = [
+        rec("S1-55k-6h", "write", 0, written=54_992, tokens=54_992),
+        rec("S1-55k-6h", "read", 6, cached=n, tokens=54_992, breakpoint_tokens=None),
+    ]
+    text = " ".join(research.implications("S1", resumed))
+    assert ("within that span the server needs no warm-up" in text) is not over
+    assert ("reads not shown to have taken their whole entry" in text) is over
+    assert ("the usage contradicts the count" in text) is over
+
+
+@pytest.mark.parametrize("over", [True, False], ids=["one-token-over", "consistent"])
+def test_the_report_classifies_no_read_whose_usage_exceeds_the_count(tmp_path: Path, over: bool):
+    # A dry S1 run, then its 55k 6 h read as the provider might return it: a miss that wrote one token more than the
+    # count of its prefix, and (a separate probe, as on a resumed run whose count failed) a read with no count of its
+    # own that cached one token more than the count recorded for its prefix. Neither is a miss or a hit in the report.
+    run_dir = tmp_path / "run"
+    r, _ = runner(run_dir)
+    assert r.run({"S1"}) == 0
+    lines = (run_dir / "records.jsonl").read_text().splitlines()
+    out = []
+    for line in lines:
+        e = json.loads(line)
+        if not e.get("pending") and e["action"] == "read" and e["probe"] in ("S1-55k-6h", "S1-55k-3h"):
+            n, u = e["breakpoint_tokens"] + over, e["usage"]
+            if e["probe"] == "S1-55k-6h":
+                u |= {"cached": 0, "written": n, "written_12h": n, "written_30m": 0}
+            else:
+                u |= {"cached": n, "written": 0, "written_12h": 0, "written_30m": 0}
+                e["breakpoint_tokens"] = None
+            u["input"] = max(u["input"], n)
+        out.append(json.dumps(e))
+    (run_dir / "records.jsonl").write_text("\n".join(out) + "\n")
+    state = json.loads((run_dir / "schedule.json").read_text())
+    s1 = section(research.write_report(run_dir, state).read_text(), "S1")
+    assert ("A read missed before the documented 12h minimum" in s1) is not over
+    assert ("S1-55k-6h at 6 h (cached 0, written" in s1) is over
+    assert ("S1-55k-3h at 3 h (cached" in s1) is over
+    assert ("the usage contradicts the count" in s1) is over

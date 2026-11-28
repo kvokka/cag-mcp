@@ -1626,6 +1626,14 @@ def test_a_write_billed_in_another_tier_qualifies_no_comparison():
     text = " ".join(research.implications("S1", s1))
     assert "1 reads (S1-55k-6h) are left out of the lifetime" in text and "not billed in the 12h tier" in text
     assert "reads that hit at none" in text
+    # S5-live: after a write billed at 30m, a prewarm that wrote the entry within 12 h shows nothing about a live one
+    live = [rec("S5-live", "write", 0, written=55_000, ttl="30m") | {"ttl": "12h"}]
+    live.append(rec("S5-live", "prewarm", 1, written=55_000))
+    line = next(x for x in research.implications("S5", live) if x.startswith("S5-live prewarm ["))
+    assert "or bill all of it in the 12h tier, so it says nothing about a live entry" in line
+    live[0] = rec("S5-live", "write", 0, written=55_000)  # the control: billed at 12h
+    line = next(x for x in research.implications("S5", live) if x.startswith("S5-live prewarm ["))
+    assert "within the documented minimum: it found no entry and wrote it again" in line
     s1[0] = rec("S1-55k-6h", "write", 0, written=55_000)
     text = " ".join(research.implications("S1", s1))
     assert "left out" not in text and "reads that hit at 6 h" in text

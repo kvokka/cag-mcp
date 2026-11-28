@@ -466,7 +466,7 @@ ranges; further
 apart, the pair keeps its line and is not counted (an entry may have lived past the younger age and not the older).
 "Did not match" needs a counted difference, "matched" needs all four pairs counted and agreeing, and anything else
 is reported as inconclusive. For the S5-live prewarm the report reads what it met from its own usage and the observed
-write before it (one that reached its breakpoint and was billed in the 12h tier): on a live entry (a read of the whole entry, no write), part of the entry, which says nothing about a whole
+write before it (the latest one, which must have reached its breakpoint and been billed in the 12h tier): on a live entry (a read of the whole entry, no write), part of the entry, which says nothing about a whole
 live entry, a write that stopped short of its breakpoint, which does not show that it wrote the entry again, or (possibly) past the documented minimum a new write that says nothing about a live entry, or within the
 minimum an entry that was gone. S6 gives each tail's usage and cost, says when a tail neither read nor wrote the cache,
 and makes no claim about the prefix being billed again when the write that dates the entry a tail met (the latest of

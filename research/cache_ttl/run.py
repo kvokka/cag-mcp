@@ -1060,26 +1060,20 @@ def _live_prewarm(rows: list[dict[str, Any]]) -> list[str]:
     out = []
     for pw in [r for r in probe if r["action"] == "prewarm" and "error" not in r]:
         u = pw["usage"]
-        prior = [
-            r
-            for r in probe
-            if r is not pw
-            and "error" not in r
-            and _billed_in(r, "12h")
-            and _reached(r)
-            and r["actual_ts"] < pw["actual_ts"]
-        ]
+        # the latest earlier write dates the entry the prewarm met; it must itself be a whole write billed at 12h
+        writes = [r for r in probe if "error" not in r and r["usage"]["written"] and r["actual_ts"] < pw["actual_ts"]]
+        last = max(writes, key=lambda r: r["actual_ts"], default=None)
         head = f"S5-live prewarm [{_hit(pw)}]"
         if any((r.get("retry") or r.get("cost_estimated")) and r["actual_ts"] <= pw["actual_ts"] for r in probe):
             out.append(f"{head}: a request of the probe was lost before it, so the entry it met is unknown.")
             continue
-        if not prior:
+        if last is None or not (_billed_in(last, "12h") and _reached(last)):
             out.append(
-                f"{head}: no earlier write billed in the 12h tier that reached its breakpoint was observed, so it says "
-                "nothing about a live entry."
+                f"{head}: the latest earlier write was not observed, or did not reach its breakpoint or bill all of it "
+                "in the 12h tier, so it says nothing about a live entry."
             )
             continue
-        lo, hi = _between(max(prior, key=lambda r: r["actual_ts"]), pw)  # from that write's call boundaries
+        lo, hi = _between(last, pw)  # from that write's call boundaries
         since = f"{_range_h(lo, hi)} h after the observed write"
         state, ttl = _state(pw, probe), _ttl_hours("12h")
         if state == "full" and not u["written"]:

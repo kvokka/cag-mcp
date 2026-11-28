@@ -72,11 +72,15 @@ class Engine:
         self.client_factory = client_factory
         self.clock = clock
         self._clients: dict[tuple, Any] = {}
+        self.secrets: set[str] = set()  # every API key seen, scrubbed from error messages by the server
 
     # --- helpers -----------------------------------------------------------------------------------------------
 
     def _config(self) -> Config | None:
-        return load_config(self.project_root, self.env)
+        cfg = load_config(self.project_root, self.env)
+        if cfg:
+            self.secrets |= {s.api_key for s in cfg.corpora.values() if s.api_key}
+        return cfg
 
     def hint(self) -> str:
         return (

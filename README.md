@@ -1,0 +1,345 @@
+# cag-mcp
+
+An MCP server, shipped as a Claude Code plugin, that answers questions about a project's documentation by
+**Cache-Augmented Generation** (CAG). The whole doc set is loaded into the context of a cheap model with a large
+window and a long-lived prompt cache; every question is asked against that same cached prefix. The model replies
+briefly and points at files and lines; the server checks every citation against the files on disk; the calling
+agent then reads those lines itself.
+
+## Why not vector search
+
+With CAG the *model* does the search, over all of the docs at once. Embeddings are tuned to match a question to a
+similarly worded question, while docs hold answers, often worded differently and spread over several files. A
+whole-corpus read used to be too expensive per question; with a ~1M-token window and a prompt cache that lives for
+hours, the doc set is written to the cache once and every later question reads it at the cached-input price.
+
+Only OpenAI is implemented. Anthropic models are out of scope for this version because their cache lives one hour
+at most.
+
+## How it works
+
+```
+ files of the checkout          snapshot (rendered once,           provider prompt cache
+ selected by include/exclude ─▶ stored on disk, never re-rendered) ─▶ (ttl 12h or 30m, minimum)
+                                          │                                  │
+ later edits ─▶ overlay (one cumulative   │                                  │
+                diff against the snapshot)│                                  │
+                                          ▼                                  ▼
+                     request = [instructions + snapshot] [overlay] [question]
+                                 └──── cached prefix ───┘
+                                          │
+                                          ▼
+              structured answer {answer, answered, citations: [{path, quote}]}
+                                          │
+                                          ▼
+          each quote is searched in the current file on disk (whitespace-normalized)
+                 found ─▶ path:start-end        not found ─▶ marked unverified, no lines
+```
+
+The prefix is the fixed instructions followed by every selected file, sorted by path, each wrapped in
+`<file path="...">`. It holds nothing that changes between requests (no timestamps, no absolute paths), so it is
+byte-identical across runs and machines and the provider can serve it from cache. Nothing from one question is
+carried into the next.
+
+## Installation as a Claude Code plugin
+
+Requirements: [uv](https://docs.astral.sh/uv/) on `PATH`, Python 3.12 or newer (uv can install it), and an OpenAI
+API key in `CAG_MCP_API_KEY` or `OPENAI_API_KEY` (or `api_key` in the user config file).
+
+The repository is the plugin: `.claude-plugin/plugin.json` is its manifest, `.mcp.json` starts the server with
+`uv run --frozen --project ${CLAUDE_PLUGIN_ROOT} cag-mcp`, and `skills/` holds the two skills. For a session:
+
+```sh
+git clone <this repository> ~/src/cag-mcp
+claude --plugin-dir ~/src/cag-mcp
+```
+
+To install it permanently, add the directory to a local plugin marketplace (`claude plugin marketplace add`,
+then `claude plugin install cag-mcp@<marketplace>`). The plugin is not published to any marketplace.
+
+One server serves every project: there is no per-project install. The project is `CLAUDE_PROJECT_DIR` when set,
+else the working directory, raised to the git top level when inside a repository. Claude Code exports
+`CLAUDE_PROJECT_DIR` (with `CLAUDE_PLUGIN_ROOT` and `CLAUDE_PLUGIN_DATA`) to the stdio MCP servers of a plugin;
+its documentation does not specify the server's working directory, so cag-mcp relies on `CLAUDE_PROJECT_DIR`.
+A project without `.cag-mcp.toml` gets a short hint from every tool naming the file and the `init` skill; the
+server does not fail.
+
+The server speaks MCP over stdio, including protocol revision 2026-07-28, through the official `mcp` SDK (2.x).
+
+## Configuration
+
+Precedence, lowest to highest:
+
+1. built-in defaults;
+2. the user file `$XDG_CONFIG_HOME/cag-mcp/config.toml` (default `~/.config/cag-mcp/config.toml`);
+3. the project file `.cag-mcp.toml` at the project root;
+4. environment variables `CAG_MCP_<KEY>` for every scalar setting.
+
+Inside the project file, a `[corpus.<name>]` table overrides the project's top-level keys for that corpus; the
+environment still wins over both. The configuration is read on every tool call, so edits apply without a restart.
+Unknown keys and values of the wrong type are errors that name the key.
+
+**Trust rule.** `provider`, `api_key` and `url` are read only from the user file and the environment. A project
+file (or a corpus table) that sets one of them is an error naming the offending key: otherwise a cloned repository
+could redirect the docs and your key to its own endpoint.
+
+| Key | Default | Environment variable | Meaning |
+|---|---|---|---|
+| `provider` | `openai` | `CAG_MCP_PROVIDER` | only `openai` is implemented; `fake` is an offline test double that quotes the best-matching line |
+| `api_key` | none | `CAG_MCP_API_KEY` | API key. Order: `CAG_MCP_API_KEY`, then the user file, then `OPENAI_API_KEY` |
+| `url` | `https://api.openai.com/v1` | `CAG_MCP_URL` | API base URL |
+| `model` | `gpt-6-luna` | `CAG_MCP_MODEL` | answering model |
+| `cache_ttl` | `12h` | `CAG_MCP_CACHE_TTL` | `30m` or `12h`, sent as `prompt_cache_options.ttl` |
+| `cache_read_extends_ttl` | `false` | `CAG_MCP_CACHE_READ_EXTENDS_TTL` | how the ledger predicts expiry: from the last write only, or from the later of the last write and the last read. The research harness is to decide the real value |
+| `reasoning_effort` | lowest the model accepts | `CAG_MCP_REASONING_EFFORT` | unset: `none` for `gpt-6-luna` and `gpt-6.1-terra`; for other models no effort is sent |
+| `respect_gitignore` | `true` | `CAG_MCP_RESPECT_GITIGNORE` | inside git, select tracked files only |
+| `max_input_tokens` | `900000` | `CAG_MCP_MAX_INPUT_TOKENS` | a larger corpus (or request) is an error |
+| `long_prompt_tokens` | `272000` | `CAG_MCP_LONG_PROMPT_TOKENS` | a larger corpus is a warning in `status` |
+| `state_dir` | `$XDG_CACHE_HOME/cag-mcp` (default `~/.cache/cag-mcp`) | `CAG_MCP_STATE_DIR` | where snapshots and ledgers live |
+| `overlay.enabled` | `true` | `CAG_MCP_OVERLAY_ENABLED` | `false`: any change rebuilds the snapshot |
+| `overlay.max_percent` | `10` | `CAG_MCP_OVERLAY_MAX_PERCENT` | overlay size as % of the snapshot; `0` disables this limit |
+| `overlay.max_tokens` | `0` | `CAG_MCP_OVERLAY_MAX_TOKENS` | absolute overlay limit in tokens; `0` disables this limit |
+| `overlay.whole_file_percent` | `50` | `CAG_MCP_OVERLAY_WHOLE_FILE_PERCENT` | a changed file whose diff exceeds this % of the new file is sent whole |
+| `corpus.<name>.include` | required | none | list of glob masks |
+| `corpus.<name>.exclude` | `[]` | none | list of glob masks |
+| `prices.<model>.input`, `.cached_input`, `.output` | built-in for two models | none | USD per 1M tokens for the cost estimate in `status` |
+
+Booleans in the environment accept `true/false`, `1/0`, `yes/no`, `on/off`; an empty variable counts as unset.
+`include`, `exclude` and `prices` are tables or lists, not scalars, so they have no environment variable. Corpus
+tables belong in the project file only; the user file may set every other key, including `prices`.
+
+Masks match paths relative to the project root with `/` separators: `**` crosses directories (`docs/**`,
+`**/*.md`), `*` and `?` do not, `[abc]` and `[!abc]` are character classes. A file matching any `exclude` mask is
+left out.
+
+A project needs at least one corpus; the conventional name is `default`, which every tool uses unless told
+otherwise. A corpus table may override any non-credential key:
+
+```toml
+# .cag-mcp.toml
+[corpus.default]
+include = ["README.md", "docs/**/*.md"]
+exclude = ["docs/generated/**"]
+
+[corpus.api]
+include = ["api/**/*.md"]
+model = "gpt-6.1-terra"
+[corpus.api.overlay]
+max_percent = 5
+```
+
+```toml
+# ~/.config/cag-mcp/config.toml
+api_key = "sk-..."
+cache_ttl = "12h"
+
+[prices."my-model"]
+input = 0.2
+cached_input = 0.02
+output = 1.0
+```
+
+Built-in prices (USD per 1M tokens, from the model pages, checked 2026-11-28):
+
+| Model | input | cached input | output |
+|---|---|---|---|
+| `gpt-6-luna` | 0.10 | 0.01 | 0.50 |
+| `gpt-6.1-terra` | 1.00 | 0.05 | 5.00 |
+
+Cache writes are billed at 1.25x the input price for the `30m` tier and 2.5x for `12h`, instead of the ordinary
+input price. For other models `status` reports tokens only, unless `prices` gives all three values.
+
+Other environment variables: `CLAUDE_PROJECT_DIR` (the project), `XDG_CONFIG_HOME` (the user file),
+`XDG_CACHE_HOME` (the default `state_dir`), `OPENAI_API_KEY` (fallback key). The research and benchmark harnesses
+read `CAG_MCP_API_KEY` / `OPENAI_API_KEY` and `CAG_MCP_URL` only.
+
+## Tools
+
+- **`ask(question, corpus = "default")`**: one Responses API call with a JSON-schema structured output (a brief
+  answer, whether the docs answer the question at all, citations as `{path, quote}`). Each quote is resolved in the
+  *current* file on disk by a whitespace-normalized match and returned as `path:start-end`. A quote that cannot be
+  found, or a path outside the corpus, is returned marked unverified with the quote and no lines; it is never
+  dropped and never given invented lines.
+- **`status(corpus?)`**: per corpus, the file count and estimated tokens, skipped (non-UTF-8) files, the snapshot
+  a question would use now with its age and predicted cache expiry, the overlay size against both limits, the last
+  request's cached and written tokens, cumulative tokens by kind over the local snapshots, an estimated cost, the
+  counts of cache-prediction mismatches, and warnings (over `long_prompt_tokens` or `max_input_tokens`).
+- **`rebuild(corpus = "default")`**: build a new snapshot from this checkout now. The next question from a checkout
+  that matches it exactly uses it (and pays its cache write); after that it is chosen like any other snapshot.
+
+Provider and configuration errors come back as readable tool errors. They never contain the API key: messages are
+scrubbed of the configured keys and of anything shaped like `sk-...`.
+
+## Skills
+
+Two skills, one copy of each, in `skills/`:
+
+- `init`: create `.cag-mcp.toml` for a project: propose masks, show the estimated token count, explain the limits.
+- `ask`: when to ask cag-mcp instead of searching files, how to phrase a question, how to treat an unverified
+  citation.
+
+**They are served as ordinary Claude Code plugin skills, not over MCP.** The installed `mcp` SDK (2.3.0) does not
+ship the MCP Skills extension (`io.modelcontextprotocol/skills`, SEP-2640), so cag-mcp uses the fallback: Claude
+Code picks the skills up from the plugin's `skills/` directory. For other MCP clients, the server also lists the
+same two files as plain resources (`skill://init/SKILL.md`, `skill://ask/SKILL.md`); it does not declare the
+Skills extension and does not implement `skills/list` or `skills/get`.
+
+## Snapshots, the overlay and worktrees
+
+State lives in `<state_dir>/<repo-id>/<corpus>/<snapshot-id>/`: `prefix.txt` (the rendered prefix, sent byte for
+byte), `manifest.json` (paths, content hashes and byte ranges in the prefix, the model) and `ledger.json`.
+
+- `repo-id` is derived from the git common directory, so **all worktrees of a repository share snapshots**.
+  Outside git it is derived from the project root.
+- `snapshot-id` is a hash of the prefix bytes, the model and the instructions: identical content always means the
+  same snapshot, whichever checkout built it.
+- **Selection.** Inside git with `respect_gitignore = true`: tracked files that match `include` and not `exclude`,
+  read from the working tree (a tracked file deleted from disk is treated as deleted). With
+  `respect_gitignore = false`, or outside git: files on disk by the same masks, skipping `.git`. Symlinks are
+  skipped. Files that are not valid UTF-8 are skipped and listed in `status`.
+- **The overlay** is one cumulative difference between a snapshot and the files of the asking checkout, recomputed
+  on every question from the manifest; there is no watcher. Per changed file a unified diff, or the whole new file
+  when the diff is larger than `overlay.whole_file_percent` of it; new files whole; deleted files named as deleted.
+  It is sent after the cached prefix, so the prefix stays cacheable.
+- **Which snapshot answers a question.** Among the snapshots of the configured model whose cache the ledger
+  predicts alive, the one with the smallest overlay for this checkout; if that overlay is within both limits it is
+  used. Otherwise (no live snapshot, every overlay over a limit, or the overlay disabled and anything changed) a new
+  snapshot is built from this checkout and used with an empty overlay.
+- The base branch moving does not rebuild anything by itself; several snapshots may coexist for branches on
+  different bases; a snapshot is never replaced, its provider cache simply expires. Snapshot directories unused for
+  7 days are removed.
+- A snapshot built from a checkout with unfinished edits becomes a base that other checkouts diff against. That
+  stays correct, at the price of a slightly larger overlay.
+- **Token counts** have no tokenizer dependency: bytes divided by 4, replaced by the measured ratio (bytes sent /
+  `usage.input_tokens`) after the first request of a snapshot.
+
+## The cache ledger
+
+Per snapshot: creation time, last cache write, last cache read, TTL, prefix size, cumulative tokens by kind
+(uncached, cached read, cache write, output) and the last request's tokens, updated from `usage` after every
+request.
+
+- Predicted alive: `now < last_write + ttl`, or from the later of the last write and the last read when
+  `cache_read_extends_ttl` is true. A snapshot never written is predicted cold.
+- Every request records whether the prediction matched `usage` (predicted alive but nothing read; predicted dead
+  but read); `status` shows the counts. This is the only "is the cache dead" detection in this version.
+- A cold write is serialized with a file lock in the snapshot directory, so parallel questions wait for one write
+  and then read it instead of each paying for a write.
+
+## What is sent to the provider, and for how long it is kept
+
+Every `ask` sends the full text of the selected files (the snapshot), the overlay of local changes and the
+question to the configured `url` (by default OpenAI), with `store: false`. Nothing else from the machine is sent,
+and the API key is sent only as the request's credential.
+
+From OpenAI's [data controls](https://developers.openai.com/api/docs/guides/your-data) (checked 2026-11-28): API
+data is not used for training unless you opt in; abuse-monitoring logs are kept for up to 30 days by default;
+prompt caching may keep encrypted key/value tensors in GPU-local storage as application state, not retained after
+a 24-hour expiration, and `prompt_cache_options.ttl` sets the minimum cache lifetime, not that maximum. Caches are
+not shared across organizations. Organizations with Zero Data Retention get `store` treated as `false` anyway.
+
+## Cache behaviour
+
+The server lives by the provider's TTL: the first question on a snapshot writes the cache (billed at the write
+price), later questions within the TTL read it at the cached-input price. A cache entry shorter than 1,024 tokens
+is not cached by the provider at all.
+
+**Warm-up and keepalive are under research.** The server contains no warm-up or keepalive code; `rebuild` builds a
+snapshot locally and does not contact the provider. Whether a keepalive is worth it depends on how the cache
+really behaves, which the research harness measures.
+
+## Provider facts: what is confirmed and what is not
+
+All OpenAI specifics are in [`src/cag_mcp/provider.py`](src/cag_mcp/provider.py). Checked against the installed
+`openai` SDK (3.60.0) types and the OpenAI documentation on 2026-11-28:
+
+- Confirmed in the SDK types: `prompt_cache_options.ttl` accepts `"30m"` and `"12h"`; `prompt_cache_options.prewarm`
+  exists; `prompt_cache_options.mode = "explicit"` without breakpoints disables caching (used by the benchmark's
+  no-cache system); `usage.input_tokens_details.cached_tokens`, `.cache_write_tokens` and
+  `.cache_write_tokens_details.ttl_30m_tokens` / `.ttl_12h_tokens` exist.
+- Confirmed in the docs: write prices 1.25x (30m) and 2.5x (12h) instead of input, minimum cacheable prompt 1,024
+  tokens, the prices above, and reasoning efforts `none, low, medium, high, xhigh, max` for both models.
+
+Not confirmed, to be checked by `research/cache_ttl/run.py --smoke` and the research run:
+
+- that `gpt-6-luna` itself accepts `ttl` and `prewarm`: the SDK and the guide say "GPT-5.6 and later"; the model
+  page does not mention them;
+- whether a read extends a 12h entry: the guide documents only that a 30m read on a 12h entry keeps the later of
+  the existing expiry and 30 minutes after the read;
+- a long-prompt surcharge above 272,000 input tokens: neither the guide nor the model page mentions one;
+- that `none` is accepted at request time (the model page lists it; `--smoke` tries `none`, `minimal`, `low`,
+  `medium` and reports the first accepted);
+- whether `cached_tokens` and `cache_write_tokens` are both counted inside `input_tokens`: cag-mcp assumes so and
+  computes uncached tokens as `input - cached - written`.
+
+## Cache research harness
+
+`research/cache_ttl/run.py` runs the experiment of PRD section 11 over about 26 hours and writes `records.jsonl`
+plus a generated `REPORT.md` into a run directory (default `research/cache_ttl/runs/<UTC timestamp>/`).
+
+```sh
+uv run research/cache_ttl/run.py --smoke                # one small write and read; checks ttl, prewarm, usage fields
+uv run research/cache_ttl/run.py --run-dir research/cache_ttl/runs/main   # the schedule; rerun to resume
+uv run research/cache_ttl/run.py --dry-run              # the whole schedule against the fake client, in seconds
+```
+
+Every time point uses its own prefix, made unique by a salt at its very start. The schedule and the finished steps
+are persisted in `schedule.json`, so a restarted process resumes where it stopped; late steps run as soon as the
+process is back, and every record carries the planned and the actual UTC time. `--max-usd` (default 10) stops the
+run before the estimated spend would exceed it. `--scenarios S1,S7` runs a subset; `--model` picks the model.
+Scenarios S1 to S8 are those of the PRD; the report states per scenario what was measured and what it implies,
+with the run's date and time in UTC and the versions of cag-mcp, `openai`, `mcp`, Python, uv and Claude Code.
+
+## Benchmark harness
+
+`benchmarks/run.py` compares, on a corpus directory and a questions file:
+
+1. cag-mcp on `gpt-6-luna` and on `gpt-6.1-terra`;
+2. a deliberately **naive** vector baseline (fixed-size chunks, OpenAI embeddings, brute-force cosine, top-k chunks
+   to the same answering model), labelled naive in every table and living only under `benchmarks/`;
+3. the answering model with the full corpus and caching disabled;
+4. a grep agent: `claude -p` with read-only tools (`Read,Grep,Glob`) in the corpus directory, on Haiku 5.5 and
+   Sonnet 5.5.
+
+```sh
+uv run --group charts benchmarks/run.py --corpus ~/proj/work/loop-manager \
+    --questions questions.jsonl --edits edits.jsonl [--include '**/*.md'] [--systems cag:gpt-6-luna,grep:haiku]
+uv run benchmarks/run.py --corpus tests/fixtures/bench/corpus \
+    --questions tests/fixtures/bench/questions.jsonl --edits tests/fixtures/bench/edits.jsonl --dry-run
+```
+
+The questions file is JSONL: `id`, `type` (`direct`, `paraphrased`, `multi`, `unanswered`), `question`, and
+`expected` as a list of `{path, anchor}` where the anchor is verbatim text of the file. The fixtures in
+`tests/fixtures/bench/` show the format of both files. The corpus is never modified in place: every system works
+on a temporary copy.
+
+Per system and question it records whether an expected file was cited, whether the cited lines overlap the expected
+ones, the time to answer, tokens by kind and the cost. Every mismatch goes to a judge (`claude -p` on Opus 5.5) that
+reads the cited lines and decides whether the answer is right; every correction of the golden set is logged with
+its reasoning in `adjudication.jsonl`, and every metric is reported twice, against the original and the adjudicated
+golden set. The overlay degradation run applies the scripted edits plus line rewrites amounting to 0 / 5 / 10 / 25 /
+50% of the corpus volume on a temporary copy, with both overlay limits off, asks about the changed facts and
+reports accuracy and citation verification per level.
+
+Results go to `benchmarks/results/<UTC date>/`: `results.jsonl`, `adjudication.jsonl`, `overlay.jsonl`, a generated
+`REPORT.md` (header: date and time in UTC, the commits of cag-mcp and of the corpus, model ids, versions of
+`openai`, `mcp`, Python, uv and Claude Code) and `accuracy.png` when matplotlib is installed (`--group charts`).
+Embedding tokens are recorded but not priced.
+
+## Benchmarks
+
+Results are pending: the benchmark has not been run against a real corpus yet.
+
+## Development
+
+```sh
+uv sync
+uv run --frozen ruff check . && uv run --frozen ruff format --check . && uv run --frozen pytest -q
+```
+
+That is the `ci` script in `t3.json`. Tests use no network and no API key: everything that talks to the provider
+runs against `cag_mcp.fake.FakeClient`, which simulates the prompt cache. `mise.toml` pins the Python and uv versions; ruff and pytest come from the `dev` dependency group.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

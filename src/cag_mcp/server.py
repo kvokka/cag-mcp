@@ -25,17 +25,13 @@ INSTRUCTIONS = (
 )
 
 
-def _secrets() -> list[str | None]:
-    return [os.environ.get("CAG_MCP_API_KEY"), os.environ.get("OPENAI_API_KEY")]
-
-
-async def _run(fn, *args) -> str:
+async def _run(engine: Engine, fn, *args) -> str:
     try:
         return await anyio.to_thread.run_sync(fn, *args)
-    except UserError as e:
-        raise ToolError(redact(str(e), *_secrets())) from None
-    except Exception as e:  # anything else still must not leak the key
-        raise ToolError(redact(f"internal error: {type(e).__name__}: {e}", *_secrets())) from None
+    except Exception as e:  # every error becomes a readable tool error without the key
+        message = str(e) if isinstance(e, UserError) else f"internal error: {type(e).__name__}: {e}"
+        secrets = [os.environ.get("CAG_MCP_API_KEY"), os.environ.get("OPENAI_API_KEY"), *engine.secrets]
+        raise ToolError(redact(message, *secrets)) from None
 
 
 def build_server(engine: Engine | None = None) -> MCPServer:
@@ -49,17 +45,17 @@ def build_server(engine: Engine | None = None) -> MCPServer:
         Returns a brief answer and citations as `path:start-end`; read the cited lines yourself. A citation the
         server could not find in the current file is marked unverified. Each question is independent.
         """
-        return await _run(engine.ask, question, corpus)
+        return await _run(engine, engine.ask, question, corpus)
 
     @server.tool()
     async def status(corpus: str | None = None) -> str:
         """Show files, tokens, the snapshot in use, its predicted cache state, overlay size, usage and cost."""
-        return await _run(engine.status, corpus)
+        return await _run(engine, engine.status, corpus)
 
     @server.tool()
     async def rebuild(corpus: str = "default") -> str:
         """Build a new snapshot of the corpus from this checkout now."""
-        return await _run(engine.rebuild, corpus)
+        return await _run(engine, engine.rebuild, corpus)
 
     # The installed `mcp` SDK has no Skills extension (SEP-2640); the skills are plugin skills. The same files are
     # also listed as plain resources so any MCP client can read them.

@@ -164,3 +164,11 @@ def test_project_root_from_env_or_cwd_raised_to_git_top(tmp_path: Path):
     plain = tmp_path / "plain"
     plain.mkdir()
     assert find_project_root({}, cwd=plain) == plain.resolve()
+
+
+def test_readme_documents_every_key_and_environment_variable():
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+    for dotted in scalar_keys():
+        assert f"`{dotted}`" in readme and f"`{env_name(dotted)}`" in readme, dotted
+    for name in ("OPENAI_API_KEY", "CLAUDE_PROJECT_DIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
+        assert f"`{name}`" in readme

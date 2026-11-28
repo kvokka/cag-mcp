@@ -511,7 +511,10 @@ uv run benchmarks/run.py --corpus tests/fixtures/bench/corpus \
 The questions file is JSONL: `id`, `type` (`direct`, `paraphrased`, `multi`, `unanswered`), `question`, and
 `expected` as a list of `{path, anchor}` where the anchor is verbatim text of the file. The edits file is JSONL:
 `id`, `path`, `old`, `new`, `question`, `anchor` (verbatim text of the new fact), and `old_fact` and `new_fact`: the
-fact the question asks about as the `old` and the `new` text state it (`3.12` and `3.13`, say). Question ids must be unique:
+fact the question asks about as the `old` and the `new` text state it (`3.12` and `3.13`, say). The question should
+ask for a short answer (`Give just the number.`): only an answer that is, as a whole, the level's fact or one of the
+optional `old_answers` / `new_answers` (other accepted short answers, each stating its own fact and not the other)
+counts as stating it. Question ids must be unique:
 a duplicate id stops the run before any system is asked. The fixtures in
 `tests/fixtures/bench/` show both formats.
 
@@ -590,7 +593,8 @@ normalized), so text that merely shares a line with the replacement is refused. 
 original fact would stay in place beside added text), or whose `anchor` is also part of its `old` text (a quote of
 the original fact would then match it), is refused too, and so is an edit without `old_fact` and `new_fact` or whose
 facts do not tell the versions apart: `old_fact` must be part of `old` and not of `new`, `new_fact` part of the anchor
-(and so of `new`) and not of `old` (whitespace normalized, case folded). An edit that keeps the old fact and only
+(and so of `new`) and not of `old`, each as a whole value (whitespace normalized, case folded; `3.13` is not part
+of `3.130`). An edit that keeps the old fact and only
 changes punctuation or adds an aside is refused this way when its facts name what the question asks; the harness
 cannot tell a mislabeled fact. When an expected fact is missing, or an earlier copy of the same text in the file comes first, the run
 stops with the edit's id. All levels are checked before the first request. There is no
@@ -610,8 +614,11 @@ metric of an edited level from its measured rows only (`n/a` when there are none
 File hit, lines overlap and verified citations show where an answer looked, not which version of the fact it gives: a
 quote of text both versions share, or of an aside added beside the edit, verifies and overlaps the edited lines. So
 two more columns score the fact the question asks about, `old_fact` at level 0 and `new_fact` above it:
-`states_fact`, an answer that states it and not the other version (an answer naming both does not say which holds),
-and `quotes_fact`, a verified citation on the expected lines whose quote holds it. The report says plainly when the run could not measure cached overlays, for example when level 0 failed or the corpus is below the
+`states_fact`, an answer that is the fact (the whole answer, whitespace normalized, case folded, stripped of quotes
+and a final period, equals the fact or one of the edit's accepted short answers; a sentence that mentions the fact,
+rejects it or gives a longer value such as `3.130` does not count), and `quotes_fact`, a verified citation on the
+expected lines whose quote holds the fact as a whole value. A correct citation counts in `quotes_fact` whatever the
+answer says. The report says plainly when the run could not measure cached overlays, for example when level 0 failed or the corpus is below the
 provider's cache minimum.
 
 Results go to `benchmarks/results/<UTC date>/` or `--out`, which must lie outside the corpus (the harness refuses it

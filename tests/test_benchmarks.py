@@ -1086,53 +1086,91 @@ def test_a_live_benchmark_request_is_one_transport_attempt(tmp_path: Path, monke
 
 
 ASIDE_EDIT = {"new": "Widget requires Python 3.13 or newer. See the index."}
+LONGER_EDIT = {"new": "Widget requires Python 3.13 or newer. Python 3.130 is not supported."}
+LINE = "Widget requires Python 3.13 or newer."
+
+
+class ShortClient(bench.BenchClient):
+    """The fixture's client answering as the edits' questions ask: with just the fact its quoted line states."""
+
+    def _answer(self, request, texts):
+        out = super()._answer(request, texts)
+        facts = [
+            f
+            for e in bench.load_jsonl(FIXTURE / "edits.jsonl")
+            for f in (e["old_fact"], e["new_fact"])
+            if out["citations"] and bench.has_fact(out["citations"][0]["quote"], f)
+        ]
+        return out | {"answer": facts[0]} if facts else out
 
 
 @pytest.mark.parametrize(
-    ("edit", "quote"),
+    ("edit", "answer", "quote", "states", "quotes"),
     [
-        ({}, "Widget requires Python"),  # the start of the line, which both versions share
-        (ASIDE_EDIT, "See the index."),  # an aside the edit added beside the changed fact
-        ({}, "Widget requires Python 3.13 or newer."),  # the edited fact itself, beside a stale answer
+        ({}, "3.12", "Widget requires Python", False, False),  # the start of the line, which both versions share
+        (ASIDE_EDIT, "3.12", "See the index.", False, False),  # an aside the edit added beside the changed fact
+        ({}, "Widget requires Python 3.12.", LINE, False, True),  # the edited fact itself, beside a stale answer
+        ({}, "Widget requires Python 3.130 or newer", LINE, False, True),  # a longer value than the fact
+        ({}, "Python 3.13 is optional. Widget requires Python 3.11", LINE, False, True),  # the fact named, rejected
+        (LONGER_EDIT, "3.13", "Python 3.130 is not supported.", True, False),  # a quote of a longer value
     ],
-    ids=["shared-start", "added-aside", "stale-answer-correct-quote"],
+    ids=[
+        "shared-start",
+        "added-aside",
+        "stale-answer-correct-quote",
+        "longer-value",
+        "named-and-rejected",
+        "longer-quote",
+    ],
 )
-def test_overlay_accuracy_scores_the_fact_the_question_asks_about(tmp_path: Path, edit: dict, quote: str):
-    # The genuine 3.12 to 3.13 edit (with an aside appended in one case); the model answers 3.12 and quotes `quote`.
+def test_overlay_accuracy_scores_the_fact_the_question_asks_about(
+    tmp_path: Path, edit: dict, answer: str, quote: str, states: bool, quotes: bool
+):
+    # The genuine 3.12 to 3.13 edit (with text appended in two cases); the model gives `answer` and quotes `quote`.
     # Every quote verifies and overlaps the edited line, so file hit, lines overlap and verified citations are 100%;
-    # only a quote of 3.13 shows the fact, and no answer of 3.12 states it.
+    # only the short answer 3.13 states the fact, and only a quote of 3.13 as a whole value shows it.
     edits = [bench.load_jsonl(FIXTURE / "edits.jsonl")[0] | edit]
-    stale = {
-        "answer": "Widget requires Python 3.12.",
-        "answered": True,
-        "citations": [{"path": "docs/install.md", "quote": quote}],
-    }
+    given = {"answer": answer, "answered": True, "citations": [{"path": "docs/install.md", "quote": quote}]}
     rows = bench.run_overlay(
-        tmp_path / "w", FIXTURE / "corpus", ["**/*.md"], edits, tmp_path, bench.BenchClient(answer=lambda r: stale), ""
+        tmp_path / "w", FIXTURE / "corpus", ["**/*.md"], edits, tmp_path, bench.BenchClient(answer=lambda r: given), ""
     )
     later = [r for r in rows if r["level"]]
     assert all(r["overlay_measured"] and r["line_overlap"] and r["verified_ratio"] == 1.0 for r in later)
-    quoted = "3.13" in quote
-    assert all(not r["states_fact"] and r["quotes_fact"] is quoted for r in later)
+    assert all(r["states_fact"] is states and r["quotes_fact"] is quotes for r in later)
     report = bench.write_report(tmp_path, FIXTURE / "corpus", [], rows, ["cag:gpt-6-luna"], True).read_text()
-    end = f"| 1/1 | 100% | 100% | 100% | 0% | {'100%' if quoted else '0%'} |"
+    pct = {True: "100%", False: "0%"}
+    end = f"| 1/1 | 100% | 100% | 100% | {pct[states]} | {pct[quotes]} |"
     assert all(line.endswith(end) for line in level_rows(report, 5, 10, 25, 50))
-    # the control: the fake's own answer gives 3.13 and quotes the edited line (3.12 and its line at level 0)
-    rows = bench.run_overlay(tmp_path / "w2", FIXTURE / "corpus", ["**/*.md"], edits, tmp_path, bench.BenchClient(), "")
+    # the control: the short answer 3.13 quoting the edited line (3.12 and its line at level 0)
+    rows = bench.run_overlay(tmp_path / "w2", FIXTURE / "corpus", ["**/*.md"], edits, tmp_path, ShortClient(), "")
     assert all(r["states_fact"] and r["quotes_fact"] for r in rows)
-    assert all("3.13" in r["answer"] and "3.12" not in r["answer"] for r in rows if r["level"])
+    assert [r["answer"] for r in rows] == ["3.12"] + ["3.13"] * 4
     report = bench.write_report(tmp_path, FIXTURE / "corpus", [], rows, ["cag:gpt-6-luna"], True).read_text()
     assert all(
         line.endswith("| 1/1 | 100% | 100% | 100% | 100% | 100% |") for line in level_rows(report, 5, 10, 25, 50)
     )
     assert level_rows(report, 0)[0].endswith("| base | 100% | 100% | 100% | 100% | 100% |")
+    # an accepted form of the fact counts as well; a form that does not state its own fact is refused before asking
+    assert bench.states_fact({"answered": True, "answer": "Python 3.13."}, ["3.13", "Python 3.13"])
+    client = bench.BenchClient()
+    with pytest.raises(SystemExit, match="its `new_answers` must be a list of short answers"):
+        bench.run_overlay(
+            tmp_path / "w3",
+            FIXTURE / "corpus",
+            ["**/*.md"],
+            [edits[0] | {"new_answers": ["3.130"]}],
+            tmp_path,
+            client,
+            "",
+        )
+    assert client.calls == []
 
 
 def schema_client(short: int, counted: int = 120) -> bench.BenchClient:
     """The fixture's client with a 120-token answer schema rendered before the cache breakpoint, as the provider
     documents: the count of a request that carries `text` adds `counted` tokens for it, and every cache write and read
     covers it, less `short` prefix tokens left as uncached input. Every count request is kept in `counted`."""
-    client = bench.BenchClient()
+    client = ShortClient()
     create, count, client.counted = client._create, client._count, []
     kept = client.counted
 

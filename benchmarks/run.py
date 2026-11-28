@@ -8,8 +8,9 @@ Questions file, one JSON object per line:
      "expected": [{"path": "docs/a.md", "anchor": "a verbatim line or phrase of that file"}]}
 Edits file for the overlay degradation run (--edits), one JSON object per line:
     {"id": "e1", "path": "docs/a.md", "old": "text in the file", "new": "replacement",
-     "question": "a question about the changed fact", "anchor": "verbatim text of the new fact",
-     "old_fact": "the fact as `old` states it", "new_fact": "the fact as `new` states it"}
+     "question": "a question about the changed fact that asks for a short answer", "anchor": "verbatim text of the
+     new fact", "old_fact": "the fact as `old` states it", "new_fact": "the fact as `new` states it",
+     "old_answers": ["optional: other accepted short answers"], "new_answers": ["..."]}
 
 The corpus is never modified in place: every system works on a temporary copy that holds only the selected regular
 files, never a `.git` pointer, a `.claude/` directory or the generated `.cag-mcp.toml`. The Claude systems (grep
@@ -138,24 +139,33 @@ def _norm(text: str) -> str:
     return " ".join(text.split()).casefold()
 
 
-def states_fact(result: dict[str, Any], fact: str, other: str) -> bool:
-    """Whether an answer gives the level's version of the fact the question asks about (`old_fact` at level 0,
-    `new_fact` above it) and not the other one: an answer that names both does not say which holds."""
-    answer = _norm(result.get("answer", ""))
-    return bool(result.get("answered")) and _norm(fact) in answer and _norm(other) not in answer
+def has_fact(text: str, fact: str) -> bool:
+    """Whether `text` holds `fact` as a whole value (both normalized as `_norm`): not inside a longer word or number,
+    so `3.13` is not in `3.130`, `13.13` or `3.13.1`."""
+    return re.search(rf"(?<![\w.]){re.escape(_norm(fact))}(?!\w|\.\w)", _norm(text)) is not None
+
+
+def states_fact(result: dict[str, Any], forms: list[str]) -> bool:
+    """Whether an answer is the level's version of the fact the question asks about: the whole answer, normalized and
+    stripped of surrounding quotes and a final period, is one of `forms` (its fact, `old_fact` at level 0 and
+    `new_fact` above it, and the edit's other accepted forms of it). The question asks for that short answer; a
+    sentence that only mentions the fact (`3.13 is optional; it requires 3.11`), a longer value (`3.130`) or an answer
+    naming both versions is not it."""
+    answer = _norm(result.get("answer", "")).strip(" .\"'`")
+    return bool(result.get("answered")) and answer in {_norm(f) for f in forms}
 
 
 def quotes_fact(result: dict[str, Any], expected: list[tuple[str, int | None, int | None]], fact: str) -> bool:
     """Whether an answer cites the level's fact itself: a verified citation on the expected lines whose quote holds
-    the fact. A quote of other text on those lines (the start the two versions share, an aside added beside the
-    edit) verifies and overlaps them, but does not show the fact."""
+    the fact as a whole value (`has_fact`). A quote of other text on those lines (the start the two versions share,
+    an aside added beside the edit) or of a longer value verifies and overlaps them, but does not show the fact."""
     return bool(result.get("answered")) and any(
         c.get("verified")
         and c["path"] == p
         and s is not None
         and c["start"] <= e
         and s <= c["end"]
-        and _norm(fact) in _norm(c["quote"])
+        and has_fact(c["quote"], fact)
         for c in result.get("citations", [])
         for p, s, e in expected
     )
@@ -650,8 +660,10 @@ def apply_edits(root: Path, files: dict[str, str], edits: list[dict], level: int
     whose `new` text is its `old` one or keeps all of it, or whose anchor is also part of the `old` text (whitespace
     normalized, as citations match), is refused too: it would score the original fact as the edited one. So is an
     edit without `old_fact` and `new_fact`, the fact the question asks about before and after it, unless `old_fact` is
-    part of `old` and not of `new`, and `new_fact` part of the anchor and not of `old` (whitespace normalized, case
-    folded, as answers are scored): only then does stating or quoting it tell the two versions apart.
+    part of `old` and not of `new`, and `new_fact` part of the anchor and not of `old`, each as a whole value
+    (`has_fact`, as quotes are scored): only then does stating or quoting it tell the two versions apart. The optional
+    `old_answers` and `new_answers`, the other short answers accepted for each version, must each state their own
+    fact and not the other.
     """
     new = dict(files)
     spans: dict[str, tuple[str, int, int]] = {}  # edit id -> (path, start, end) offsets of the text it put there
@@ -682,17 +694,26 @@ def apply_edits(root: Path, files: dict[str, str], edits: list[dict], level: int
                     f"edit {e['id']}: no {' or '.join(f'`{k}`' for k in missing)}: the fact the question asks "
                     "about, as the `old` and the `new` text state it"
                 )
-            was, now = _norm(e["old_fact"]), _norm(e["new_fact"])
-            if was not in old.casefold() or was in new_fact.casefold():
+            was, now = e["old_fact"], e["new_fact"]
+            if not has_fact(old, was) or has_fact(new_fact, was):
                 raise SystemExit(
-                    f"edit {e['id']}: its `old_fact` `{e['old_fact']}` must be part of its `old` text and not of its "
+                    f"edit {e['id']}: its `old_fact` `{was}` must be part of its `old` text and not of its "
                     "`new` one, or the edit does not change the fact the question asks about"
                 )
-            if now not in anchor.casefold() or now in old.casefold():
+            if not has_fact(anchor, now) or has_fact(old, now):
                 raise SystemExit(
-                    f"edit {e['id']}: its `new_fact` `{e['new_fact']}` must be part of its anchor (and so of its `new` "
+                    f"edit {e['id']}: its `new_fact` `{now}` must be part of its anchor (and so of its `new` "
                     "text) and not of its `old` text, or a quote or answer of it does not show the edit"
                 )
+            for k, mine, other in (("old_answers", was, now), ("new_answers", now, was)):
+                forms = e.get(k, [])
+                if not isinstance(forms, list) or not all(
+                    isinstance(f, str) and has_fact(f, mine) and not has_fact(f, other) for f in forms
+                ):
+                    raise SystemExit(
+                        f"edit {e['id']}: its `{k}` must be a list of short answers that each state `{mine}` and not "
+                        f"`{other}`"
+                    )
         delta = len(fact) - len(e["old"])
         for k, (p, s, end) in spans.items():
             if p != path or end <= at:
@@ -777,8 +798,10 @@ def run_overlay(
         total = sum(len(t.encode()) for t in sys_.files.values())
         for e in edits:
             base = {"level": level, "changed_percent": round(100 * changed / total, 2), "edit": e["id"]}
-            # the fact this level's answer should give, and the other version of it
-            fact, other = (e["new_fact"], e["old_fact"]) if level else (e["old_fact"], e["new_fact"])
+            # the fact this level's answer should give, and the short answers accepted for it
+            fact, forms = (
+                (e["new_fact"], e.get("new_answers", [])) if level else (e["old_fact"], e.get("old_answers", []))
+            )
             q = {"type": "direct", "expected": [{"path": e["path"], "anchor": e["anchor"] if level else e["old"]}]}
             started, sent.last = time.monotonic(), None
             try:
@@ -807,7 +830,7 @@ def run_overlay(
                 }
                 | _billing(r["usage"], r["cost_usd"])
                 | score(q, r, expected)
-                | {"states_fact": states_fact(r, fact, other), "quotes_fact": quotes_fact(r, expected, fact)}
+                | {"states_fact": states_fact(r, [fact, *forms]), "quotes_fact": quotes_fact(r, expected, fact)}
             )
     check_overlay(rows)
     with (out / "overlay.jsonl").open("w") as f:

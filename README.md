@@ -1,11 +1,8 @@
 # cag-mcp
 
 > [!WARNING]
-> **Status: blocked.** cag-mcp needs a prompt cache that lives for hours. Through a ChatGPT subscription (the
-> intended default) no client can ask for one today: the subscription backend rejects `prompt_cache_options`, and
-> relying on its undocumented default lifetime is not a basis for this project. Work resumes when OpenAI exposes
-> cache controls on the subscription route. Details in [Status](#status-blocked-on-openai-subscription-caching);
-> the agreed next steps are in [docs/TODO.md](docs/TODO.md) (do them, then delete that file).
+> **Status: blocked.** cag-mcp needs a prompt cache that lives for hours, and a ChatGPT subscription (the intended
+> default) cannot provide one: see [Status](#status-blocked-on-openai-subscription-caching).
 
 An MCP server, shipped as a Claude Code plugin, that answers questions about a project's documentation by
 **Cache-Augmented Generation** (CAG). The whole doc set is loaded into the context of a cheap model with a large
@@ -15,39 +12,18 @@ agent then reads those lines itself.
 
 ## Status: blocked on OpenAI subscription caching
 
-The plan was to run on a ChatGPT subscription through Codex by default, with a 12h prompt cache
-(`prompt_cache_options.ttl = "12h"`, as the public Responses API offers). Findings, checked on 2026-11-28/29 with
-Codex CLI 0.172.0 and `gpt-6-luna`, going through a CLIProxyAPI proxy to the ChatGPT Codex backend:
+Checked on 2026-11-28/29 with Codex CLI 0.172.0 and `gpt-6-luna` through a ChatGPT subscription:
 
-- **The subscription backend rejects cache controls.** With `prompt_cache_options.ttl = "12h"` it answers
-  `400 prompt_cache_options is not supported on this model` on `gpt-6-luna`, `gpt-6.1-terra`, `gpt-6.2-sol` and
-  `gpt-6.2-astra`. Explicit breakpoints fare no better: `prompt_cache_breakpoint is not supported on this model`
-  ([openai/codex#35300](https://github.com/openai/codex/issues/35300),
-  [#51353](https://github.com/openai/codex/issues/51353)). CLIProxyAPI strips both fields for that reason
-  ([router-for-me/CLIProxyAPI#4915](https://github.com/router-for-me/CLIProxyAPI/issues/4915)); a proxy rule that
-  re-adds the TTL after the stripping only surfaced the 400.
-- **Codex cannot send a TTL anyway.** Codex core has a per-turn `prompt_cache_ttl` (`30m` / `12h`) since
-  [openai/codex#59480](https://github.com/openai/codex/pull/59480), but the app-server hardcodes it to `None`
-  (`codex-rs/app-server/src/request_processors/turn_processor.rs`), `codex exec` has no option for it, and no config
-  key sets it. Zed's `codex-acp` and `codex mcp-server` add nothing here. External PRs to openai/codex are not
-  accepted.
-- **Cache reuse follows the `session-id` header, not `prompt_cache_key`**
-  ([openai/codex#44716](https://github.com/openai/codex/issues/44716),
-  [#44862](https://github.com/openai/codex/pull/44862)). Codex sets it to the thread id, so a new thread per
-  question misses a byte-identical prefix (only Codex's own ~5k-token tool item is cached). An ephemeral
-  `thread/fork` of one persistent root thread, or `thread/revert` between turns, reused ~99% (24,704 of 24,913
-  tokens); so did a relay that pins `session-id` per prefix. Byte-identical requests still miss now and then.
-- **The default lifetime is undocumented.** Responses report `prompt_cache_retention: "24h"` and the
-  `ttl_30m_tokens` / `ttl_12h_tokens` fields, but `cache_write_tokens` is always 0. A ~10k-token prefix was still
-  cached 35 and 70 minutes after it was written (2 of 2 prefixes each), but none of 5 prefixes was cached 3 hours
-  after it was written: so the default lives somewhere between 70 minutes and 3 hours, far from the 24h it reports
-  and from the 12h this project needs. A read that misses rewrites the entry (the next read 20 s later is cached).
-  None of 3 prefixes was cached after 6 hours either; the 12-hour point is still being measured.
+- the subscription backend rejects `prompt_cache_options` (no 12h TTL) and explicit cache breakpoints with a 400;
+- Codex cannot send a TTL anyway: its app-server hardcodes it off, and `codex exec` and ACP offer nothing;
+- the default cache dies between 70 minutes and 3 hours after a write (0 of 8 prefixes alive at 3 and 6 hours),
+  although the backend reports a 24h retention, and cache writes are never reported.
 
-We asked OpenAI for cache controls on the subscription route and for the app-server / `codex exec` to expose the TTL
-and the cache affinity: [#29377](https://github.com/openai/codex/issues/29377#issuecomment-7247337305),
-[#35300](https://github.com/openai/codex/issues/35300#issuecomment-7247337615). The API-key mode described below
-is unaffected: the public API documents the 12h TTL (not yet verified with a key).
+Building on that undocumented default makes no sense, so work stops until OpenAI exposes cache controls on the
+subscription route. The API-key mode below is not affected. The full story, measurements and links:
+[docs/openai-subscription-caching.md](docs/openai-subscription-caching.md). The work agreed for when it unblocks:
+[docs/TODO.md](docs/TODO.md) (do it, then delete that file).
+
 
 ## Why not vector search
 

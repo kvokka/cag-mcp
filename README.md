@@ -1,10 +1,29 @@
 # cag-mcp
 
+> [!WARNING]
+> **Status: blocked.** cag-mcp needs a prompt cache that lives for hours, and a ChatGPT subscription (the intended
+> default) cannot provide one: see [Status](#status-blocked-on-openai-subscription-caching).
+
 An MCP server, shipped as a Claude Code plugin, that answers questions about a project's documentation by
 **Cache-Augmented Generation** (CAG). The whole doc set is loaded into the context of a cheap model with a large
 window and a long-lived prompt cache; every question is asked against that same cached prefix. The model replies
 briefly and points at files and lines; the server checks every citation against the files on disk; the calling
 agent then reads those lines itself.
+
+## Status: blocked on OpenAI subscription caching
+
+Checked on 2026-11-28/29 with Codex CLI 0.172.0 and `gpt-6-luna` through a ChatGPT subscription:
+
+- the subscription backend rejects `prompt_cache_options` (no 12h TTL) and explicit cache breakpoints with a 400;
+- Codex cannot send a TTL anyway: its app-server hardcodes it off, and `codex exec` and ACP offer nothing;
+- the default cache dies between 70 minutes and 3 hours after a write (0 of 8 prefixes alive at 3 and 6 hours),
+  although the backend reports a 24h retention, and cache writes are never reported.
+
+Building on that undocumented default makes no sense, so work stops until OpenAI exposes cache controls on the
+subscription route. The API-key mode below is not affected. The full story, measurements and links:
+[docs/openai-subscription-caching.md](docs/openai-subscription-caching.md). The work agreed for when it unblocks:
+[docs/TODO.md](docs/TODO.md) (do it, then delete that file).
+
 
 ## Why not vector search
 

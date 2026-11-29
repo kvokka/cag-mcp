@@ -39,8 +39,10 @@ Codex CLI 0.172.0 and `gpt-6-luna`, going through a CLIProxyAPI proxy to the Cha
   tokens); so did a relay that pins `session-id` per prefix. Byte-identical requests still miss now and then.
 - **The default lifetime is undocumented.** Responses report `prompt_cache_retention: "24h"` and the
   `ttl_30m_tokens` / `ttl_12h_tokens` fields, but `cache_write_tokens` is always 0. A ~10k-token prefix was still
-  cached 35 and 70 minutes after it was written; longer points (3, 6 and 12 hours, several reads each) are being
-  measured. Even a long default would be an unpromised behaviour to build on.
+  cached 35 and 70 minutes after it was written (2 of 2 prefixes each), but none of 5 prefixes was cached 3 hours
+  after it was written: so the default lives somewhere between 70 minutes and 3 hours, far from the 24h it reports
+  and from the 12h this project needs. A read that misses rewrites the entry (the next read 20 s later is cached).
+  The 6- and 12-hour points are still being measured.
 
 We asked OpenAI for cache controls on the subscription route and for the app-server / `codex exec` to expose the TTL
 and the cache affinity: [#29377](https://github.com/openai/codex/issues/29377#issuecomment-7247337305),

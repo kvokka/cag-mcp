@@ -42,7 +42,7 @@ Codex CLI 0.172.0 and `gpt-6-luna`, going through a CLIProxyAPI proxy to the Cha
   cached 35 and 70 minutes after it was written (2 of 2 prefixes each), but none of 5 prefixes was cached 3 hours
   after it was written: so the default lives somewhere between 70 minutes and 3 hours, far from the 24h it reports
   and from the 12h this project needs. A read that misses rewrites the entry (the next read 20 s later is cached).
-  The 6- and 12-hour points are still being measured.
+  None of 3 prefixes was cached after 6 hours either; the 12-hour point is still being measured.
 
 We asked OpenAI for cache controls on the subscription route and for the app-server / `codex exec` to expose the TTL
 and the cache affinity: [#29377](https://github.com/openai/codex/issues/29377#issuecomment-7247337305),
